@@ -1857,7 +1857,9 @@ use crate::viewport;
 
         // 换一份补丁：缓存整份作废。
         const Q: &str = "--- a/b.rs\n+++ b/b.rs\n@@ -1,1 +1,1 @@\n-fn a() {}\n+fn b() {}\n";
-        app.set_patch(layout(Q, false), "b.rs".to_owned());
+        let q = layout(Q, false);
+        let cols = q.iter().map(|l| columns(&l.text)).max().unwrap_or(0);
+        app.set_patch(q, "b.rs".to_owned(), cols);
         assert!(app.diff_marks.borrow().is_empty(), "换了补丁，旧词级标记还留着");
     }
 
@@ -11841,4 +11843,5 @@ use crate::viewport;
         // 量的那四格都还在这儿。
         assert!(v.title.as_deref().unwrap_or("").starts_with("GitX "), "窗口标题没了：{:?}", v.title);
     }
+
 

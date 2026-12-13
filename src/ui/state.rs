@@ -1132,7 +1132,7 @@ pub(crate) enum Msg {
     Search { repo: String, seq: u64, query: String, commits: Vec<Commit> },
     /// 侧栏点开的那条贮藏改了哪些文件。和 `CommitFiles` 分开：选中项不是同一种行。
     StashFiles { repo: String, index: usize, files: Vec<DiffEntry> },
-    Patch { repo: String, seq: u64, label: String, lines: Vec<DiffLine> },
+    Patch { repo: String, seq: u64, label: String, lines: Vec<DiffLine>, cols: usize },
     /// 文件历史列表（`git log --follow`）。空列表是合法结果：未跟踪文件就是没有历史。
     FileLog { repo: String, seq: u64, path: String, entries: Vec<FileLogEntry> },
     /// 历史面板里选中那条提交对这个文件的补丁。

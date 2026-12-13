@@ -698,7 +698,10 @@ impl Gitx {
         self.busy = true;
         gitx::lang::spawn(move || {
             let lines = patch_of(&repo, &target).map(|p| layout(p, show_files)).unwrap_or_default();
-            let _ = tx.send(Msg::Patch { repo, seq, label, lines });
+            // 横向可滚宽度在**工作线程**上就扫完：30 000 行的补丁逐字过一遍是 3.4ms，
+            // 放在 UI 线程上就是打开差异时的一下顿（见 `set_patch` 为什么不再算它）。
+            let cols = lines.iter().map(|l| columns(&l.text)).max().unwrap_or(0);
+            let _ = tx.send(Msg::Patch { repo, seq, label, lines, cols });
         });
     }
 
@@ -1850,9 +1853,9 @@ impl Gitx {
                         self.commit_files = files;
                     }
                 }
-                Msg::Patch { repo, seq, label, lines } => {
+                Msg::Patch { repo, seq, label, lines, cols } => {
                     if self.repo.as_deref() == Some(repo.as_str()) && seq == self.seq {
-                        self.set_patch(lines, label);
+                        self.set_patch(lines, label, cols);
                     }
                 }
                 Msg::FileLog { repo, seq, path, entries } => {
@@ -4133,10 +4136,10 @@ impl Gitx {
     /// 一份新补丁落地。行、可见行、横向宽度、折叠与搜索全部重来，词级缓存也作废——
     /// 这几件事必须同进同退：少清一样，下一份补丁就会带着上一份的折叠、搜索或者
     /// 词级标记，而那些下标对这份补丁是别人的行。
-    pub(crate) fn set_patch(&mut self, lines: Vec<DiffLine>, label: String) {
-        // 横向可滚宽度只在这里算一次：差异区每帧问一遍就是给 28 875 行的补丁
-        // 每帧重扫一遍字符。
-        self.diff_cols = lines.iter().map(|l| columns(&l.text)).max().unwrap_or(0);
+    pub(crate) fn set_patch(&mut self, lines: Vec<DiffLine>, label: String, cols: usize) {
+        // 横向可滚宽度由工作线程随补丁一起送来（`request`）：这里再算一遍就是
+        // 在 UI 线程上给 28 875 行逐字扫，打开差异时会顿一下。
+        self.diff_cols = cols;
         self.diff = lines;
         // 折叠状态跟着补丁重来：上一份补丁的第 3 个文件，和这一份的第 3 个文件
         // 不是同一个文件；把折叠留着会让用户打开新差异就少了一块。
