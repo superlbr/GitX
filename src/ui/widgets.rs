@@ -585,6 +585,13 @@ pub(crate) fn primary_action(m: &mut Modal) -> Option<Action> {
             }
             AddTab::New => (!raw.is_empty()).then(|| Action::Init { path: raw.clone() }),
         },
+        // 新建分组 = 把这一本放进那个名字里。名字空着按不动；「未分组」是空串在界面上
+        // 的说法，不许被起成组名（否则首页会有两个「未分组」）。
+        Form::NewGroup { path } => (!raw.is_empty() && !is_reserved_group(&raw))
+            .then(|| Action::SetRepoGroup { path: path.clone(), group: raw.clone() }),
+        // 改名到同一个名字 = 什么都不会变，按下去只会关掉卡片，所以直接不产出动作。
+        Form::RenameGroup { from } => (!raw.is_empty() && !is_reserved_group(&raw) && &raw != from)
+            .then(|| Action::RenameGroup { from: from.clone(), to: raw.clone() }),
         Form::Commit { desc, amend, push_after } => {
             let msg = crate::ui::data::commit_text(&raw, desc);
             // 关卡看的是**摘要**，不是拼出来的整串：`commit_text` 会把空的摘要和描述拼成
@@ -1161,7 +1168,9 @@ pub(crate) fn counts_font() -> FontId {
 /// 宽度贴着名字现量（`layout_no_wrap`），左右各 `TAB_PILL_PAD`。
 /// 圆角 999 落到 egui：`CornerRadius` 是 u8，取半高 `TAB_PILL_R` 画出来就是同一颗胶囊。
 /// 不用 `selectable_label`：它的底色铺满整格且不带圆角，看着不像胶囊。
-pub(crate) fn repo_tab(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
+/// 顶栏一枚仓库胶囊。返回 `Response` 而不是 `bool`：除了「点一下切过去」，
+/// 右键还要能挂「从列表移出」（§2.1 那条列表在首页，tab 是同一个入口的第二处）。
+pub(crate) fn repo_tab(ui: &mut egui::Ui, label: &str, active: bool) -> Response {
     // 选中那一枚走真字重（预览稿 `.tab.on{font-weight:600}`）；§3.4 说 600 只有拉丁/数字吃得进
     // 真字重，仓库名正是拉丁。
     let font = tab_font(active);
@@ -1172,7 +1181,7 @@ pub(crate) fn repo_tab(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
     let fill = if active { ACCENT_SOFT } else if resp.hovered() { BG_HOVER } else { Color32::TRANSPARENT };
     p.rect(rect, egui::CornerRadius::same(TAB_PILL_R), fill, Stroke::NONE, egui::StrokeKind::Inside);
     p.galley(rect.min + vec2(TAB_PILL_PAD, (rect.height() - galley.size().y) / 2.0), galley, ink);
-    resp.clicked()
+    resp
 }
 
 /// tab 上那行字用哪档字重：选中走真字重，未选中走常规。收纳那本账量的必须是**画的那一档**，
@@ -1238,13 +1247,21 @@ pub(crate) fn more_tab_width(ui: &egui::Ui) -> f32 {
 /// 卡高钉在 `HOME_CARD_H`（54 = 内容 34 + 上下内边距 18 + 边 2），卡片之间 8pt 才走得齐。
 /// 不用 `Button`：它给不了两行不同字级 + 右对齐备注；也不在卡里放子按钮，
 /// 免得「点卡」与「点卡里的按钮」抢同一下。
+/// 首页仓库卡上那一下落在哪儿。整卡可点 = 打开那个仓库；右端那枚 `×` 只办「从列表移出」，
+/// 两件事分开报——点 × 不能连带把仓库打开（否则「删一个」等于「又开一个」）。
+pub(crate) struct HomeCardHit {
+    pub(crate) response: egui::Response,
+    pub(crate) open: bool,
+    pub(crate) remove: bool,
+}
+
 pub(crate) fn home_repo_card(
     ui: &mut egui::Ui,
     name: &str,
     path: &str,
     note: &str,
     current: bool,
-) -> bool {
+) -> HomeCardHit {
     let avail = ui.available_rect_before_wrap();
     let expected = Rect::from_min_size(avail.min, vec2(avail.width(), HOME_CARD_H));
     let hover = ui.rect_contains_pointer(expected);
@@ -1256,31 +1273,88 @@ pub(crate) fn home_repo_card(
         BG_WINDOW
     };
     let edge = if current { ACCENT_LINE } else { BORDER_SUBTLE };
-    let card = egui::Frame::NONE
-        .fill(fill)
-        .stroke(Stroke::new(1.0, edge))
-        .corner_radius(egui::CornerRadius::same(HOME_CARD_RAD))
-        .inner_margin(egui::Margin::symmetric(12, 9))
-        .show(ui, |ui| {
-            ui.set_width((avail.width() - 26.0).max(0.0));
-            ui.set_min_height(HOME_CARD_H - 20.0);
-            ui.label(
-                RichText::new(name)
-                    .size(14.0)
-                    .color(TEXT_PRIMARY)
-                    .family(crate::ui::fonts::semibold_family()),
-            );
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(path).size(11.0).color(TEXT_MUTED));
-                if !note.is_empty() {
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(note).size(11.0).color(TEXT_MUTED));
-                    });
-                }
-            });
-        });
-    ui.interact(card.response.rect, ui.scope_id().with(("home-repo", path)), Sense::click())
-        .clicked()
+    // 卡高**自己占**：`Frame::show` 量的是里面两行字，字体度量一换（14pt 的 galley 17 而不是 13）
+    // 卡就长到 73，下一张压上来 9pt——用户在首页截图里看到的就是这个。所以这张卡不用 `Frame`，
+    // 先占满 `HOME_CARD_H` 再往上画：名字 / 路径 / 备注都是绝对坐标，字号换了高度也不动。
+    let (_, rect) = ui.allocate_space(vec2(avail.width(), HOME_CARD_H));
+    let p = ui.painter();
+    p.rect(
+        rect,
+        egui::CornerRadius::same(HOME_CARD_RAD),
+        fill,
+        Stroke::new(1.0, edge),
+        egui::StrokeKind::Inside,
+    );
+    // 文字只画到 × 那一格之前：长路径被裁掉，而不是从按钮底下穿过去。
+    let text = Rect::from_min_max(
+        pos2(rect.min.x + 12.0, rect.min.y),
+        pos2(rect.max.x - 12.0 - HOME_CARD_ACT, rect.max.y),
+    );
+    let tp = ui.painter().with_clip_rect(text);
+    let name_font = FontId::new(14.0, crate::ui::fonts::semibold_family());
+    tp.text(pos2(text.min.x, rect.min.y + 8.0), Align2::LEFT_TOP, name, name_font, TEXT_PRIMARY);
+    tp.text(pos2(text.min.x, rect.max.y - 8.0), Align2::LEFT_BOTTOM, path, FontId::proportional(11.0), TEXT_MUTED);
+    if !note.is_empty() {
+        tp.text(
+            pos2(text.max.x, rect.max.y - 8.0),
+            Align2::RIGHT_BOTTOM,
+            note,
+            FontId::proportional(11.0),
+            TEXT_MUTED,
+        );
+    }
+    // `click_and_drag`：点一下打开；按住拖走 = 把这张卡拖到某个组头上（落点由 `home_page` 判）。
+    let resp = ui.interact(rect, ui.scope_id().with(("home-repo", path)), Sense::click_and_drag());
+    // × 一直是画着的（不是悬停才现形）：用户抱怨的正是「找不到怎么删」，藏起来等于没画。
+    // 只是平时走辅助灰，悬停才提亮。
+    //
+    // 这里**不摆子按钮**（`ui.put`）：那一下会把外层光标挪到按钮那条线上，两张卡就贴住了。
+    // 画一个字形 + 在同一块矩形上 `interact`，光标仍由 `allocate_space` 管，卡间距才是
+    // `item_spacing` 那一档。注册在卡之后 = 压在卡上面，点 × 不会被卡抢走。
+    let br = Rect::from_center_size(
+        pos2(rect.max.x - 12.0 - HOME_CARD_ACT / 2.0, rect.center().y),
+        vec2(18.0, 18.0),
+    );
+    let b = ui.interact(br, ui.scope_id().with(("home-remove", path)), Sense::click());
+    ui.painter().text(
+        br.center(),
+        Align2::CENTER_CENTER,
+        "×",
+        FontId::proportional(13.0),
+        if b.hovered() { TEXT_PRIMARY } else { TEXT_MUTED },
+    );
+    let remove = b
+        .on_hover_text(tr!("从列表移出（仓库文件不动）", "Remove from this list (the files stay)"))
+        .clicked();
+    HomeCardHit { open: resp.clicked() && !remove, remove, response: resp }
+}
+
+/// 首页里一组仓库的标题行：11px 次要灰 + 右对齐计数（§2 那套层级），宽度跟着首页
+/// 正文 720 走。**不能借 `side_group_row`**：那一行的坐标是 188pt 侧栏的绝对数。
+///
+/// 左边那枚三角是**画出来的**，不是一个字号：`▾`（U+25BE）不在字体链里（见 `ARROW` 那注），
+/// 而这枚要跟着「折起来 / 摊开」换方向。标题从 x+16 起，判据按整块字找，不受这 14pt 影响。
+pub(crate) fn home_group_row(ui: &mut egui::Ui, title: &str, count: usize, collapsed: bool, hot: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HOME_GROUP_H), Sense::click());
+    let p = ui.painter();
+    if hot {
+        // 拖着一张卡悬在组头上：整行铺主色软底，松手就落进这一组。
+        p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), egui::CornerRadius::same(6), ACCENT_SOFT);
+    } else if resp.hovered() {
+        p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), egui::CornerRadius::same(6), BG_HOVER);
+    }
+    let c = pos2(rect.min.x + 7.0, rect.center().y);
+    let s = 4.0;
+    let tri = if collapsed {
+        vec![pos2(c.x - s * 0.7, c.y - s), pos2(c.x - s * 0.7, c.y + s), pos2(c.x + s, c.y)]
+    } else {
+        vec![pos2(c.x - s, c.y - s * 0.7), pos2(c.x + s, c.y - s * 0.7), pos2(c.x, c.y + s)]
+    };
+    p.add(egui::Shape::convex_polygon(tri, TEXT_MUTED, Stroke::NONE));
+    let cy = rect.center().y;
+    p.text(pos2(rect.min.x + 16.0, cy), Align2::LEFT_CENTER, title, FontId::proportional(11.0), TEXT_SECONDARY);
+    p.text(pos2(rect.max.x - 2.0, cy), Align2::RIGHT_CENTER, count.to_string(), FontId::proportional(11.0), TEXT_MUTED);
+    resp
 }
 
 /// 首页「代码托管」那一行前面的平台小药丸（GitHub / Gitee / Codeup）。
@@ -2142,4 +2216,38 @@ pub(crate) fn blame_row(ui: &mut egui::Ui, width: f32, line: &BlameLine) {
         },
     );
     fix_pitch(ui, rect);
+}
+
+/// 差异区一行正文的排版活：整行按一种颜色，`marks` 那几段（字节区间）垫一层更深的底。
+///
+/// 为什么要 `LayoutJob` 而不是 `RichText`：`RichText` 一种颜色管整行，垫不了「只给这几个字
+/// 加深底色」；`LayoutJob` 的每段自带 `background`，epaint 会按段铺底色（`add_row_backgrounds`），
+/// 而且还是一个 `Label`——选取、复制、横向滚动的行为和以前一样。
+///
+/// 区间先夹到字符边界上：词对齐是按字节算的，这里再防一手，切出半个汉字就是一次 panic。
+pub(crate) fn diff_line_job(
+    text: &str,
+    marks: &[(usize, usize)],
+    font: FontId,
+    color: Color32,
+    mark: Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let base = egui::TextFormat { font_id: font, color, ..Default::default() };
+    let mut cut = 0usize;
+    for &(s, e) in marks {
+        let (s, e) = (s.min(text.len()), e.min(text.len()));
+        if s < cut || s >= e || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+            continue;
+        }
+        if s > cut {
+            job.append(&text[cut..s], 0.0, base.clone());
+        }
+        job.append(&text[s..e], 0.0, egui::TextFormat { background: mark, ..base.clone() });
+        cut = e;
+    }
+    if cut < text.len() {
+        job.append(&text[cut..], 0.0, base);
+    }
+    job
 }

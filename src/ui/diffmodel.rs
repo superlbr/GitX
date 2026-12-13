@@ -115,6 +115,10 @@ pub(crate) struct DiffLine {
     /// 按钮往 core 传的就是它——`git::hunk_patch` 用同一套数法，两边不用换算。
     /// `None` 留给文件头那一行（`Kind::File`）。
     pub(crate) hunk: Option<usize>,
+    /// 同一块里**配对**的另一行（`layout` 里按「删一段 + 加一段」逐条对齐出来的下标）。
+    /// 配对的两行只差几个字，画的时候把那几个字单独加深（`changed_spans`）；
+    /// 没配上的增/删行整行就是改动，不另画。
+    pub(crate) pair: Option<usize>,
 }
 
 /// 把补丁文本排成带行号的行。**在工作线程上跑**，帧里只管画视口那几十行。
@@ -160,6 +164,7 @@ pub(crate) fn layout(patch: impl Into<Arc<str>>, show_files: bool) -> Vec<DiffLi
                     text: DiffText::owned(diff_path(rest)),
                     file,
                     hunk: None,
+                    pair: None,
                 });
             }
             continue;
@@ -190,6 +195,15 @@ pub(crate) fn layout(patch: impl Into<Arc<str>>, show_files: bool) -> Vec<DiffLi
                     format!("Hunk {hunk}: lines {o0}-{o1} (new {n0}-{n1})")
                 )
             };
+            // `@@ … @@ fn parse()` 尾巴上那句是 git 给的**最近的函数/结构体**。原来整行扔掉，
+            // 人看到「块 7： 行 412-418」得自己去上面找这是哪个函数；omnidiff 的 headless
+            // 输出也把这一句补在块头上（“prefixes a hunk with the nearest function”）。
+            // 它是仓库内容，不翻译；太长（有的语言把签名整行写出来）就留 40 个字。
+            let ctx = line.rsplit_once("@@").map(|(_, tail)| tail.trim()).unwrap_or("");
+            let head = match ctx {
+                "" => head,
+                _ => format!("{head} · {}", elide(ctx, 40)),
+            };
             out.push(DiffLine {
                 kind: Kind::Hunk,
                 old: None,
@@ -197,6 +211,7 @@ pub(crate) fn layout(patch: impl Into<Arc<str>>, show_files: bool) -> Vec<DiffLi
                 text: DiffText::owned(head),
                 file,
                 hunk: Some(hunk),
+                pair: None,
             });
             continue;
         }
@@ -219,8 +234,47 @@ pub(crate) fn layout(patch: impl Into<Arc<str>>, show_files: bool) -> Vec<DiffLi
                 (Kind::Ctx, Some(o), Some(n))
             }
         };
-        out.push(DiffLine { kind, old: o, new: n, text: DiffText::span(&patch, start, end), file, hunk: Some(hunk) });
+        out.push(DiffLine { kind, old: o, new: n, text: DiffText::span(&patch, start, end), file, hunk: Some(hunk), pair: None });
     }
+    pair_runs(&mut out);
+    out
+}
+
+/// 把每一段「删 k 行 + 加 m 行」按顺序配起来（第 i 删 ↔ 第 i 加，配到短的为止）。
+///
+/// 为什么要配：git 只说“这几行没了、这几行来了”，一行里到底动了几个字要靠两行对齐才知道。
+/// 配上的两行画成「整行浅底 + 改动处深底」，一行改一个 `+`→`-` 时才不会整行糊成一块重色。
+/// 不追求最优对齐（那是 difftastic/omnidiff 拿语法树干的事）：顺序配对在同一段里几乎总是对，
+/// 配错的代价只是那两行退化成整行铺底——和没配一样，不会说假话。
+fn pair_runs(lines: &mut [DiffLine]) {
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].kind != Kind::Del {
+            i += 1;
+            continue;
+        }
+        let d0 = i;
+        while i < lines.len() && lines[i].kind == Kind::Del {
+            i += 1;
+        }
+        let a0 = i;
+        while i < lines.len() && lines[i].kind == Kind::Add {
+            i += 1;
+        }
+        for k in 0..(a0 - d0).min(i - a0) {
+            lines[d0 + k].pair = Some(a0 + k);
+            lines[a0 + k].pair = Some(d0 + k);
+        }
+    }
+}
+
+/// 截到 `max` 个字（按字符数，不按字节）：hunk 尾巴那句函数签名可能一整行长。
+fn elide(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
     out
 }
 
@@ -306,4 +360,158 @@ pub(crate) fn hunk_header(line: &str) -> (u32, u32, u32, u32) {
     let (a, ac) = parse(it.next());
     let (c, cc) = parse(it.next());
     (a, ac, c, cc)
+}
+
+// ------------------------------------------------------------------------ 词级改动
+/// 一对配好的增/删行里**各自真正改掉的那几段**（字节区间，各自相对自己那一行的正文）。
+///
+/// 这是 omnidiff 那一类工具最值钱的一格：Unix diff 只会说「整行没了、整行来了」，
+/// 人得自己在一红一绿里找那一个 `+` 变 `-`。这里先剥掉两行共有的头尾，再把剩下那一截
+/// 按「词」对齐（`tokens` + LCS），没对上的词就是改掉的。
+///
+/// 只做**词**这一层，不做语法树：`+-` 改一个运算符、`foo(a)` → `foo(b)`、整行重排，
+/// 词对齐都够用，而且预算得住（一行 200 词封顶，超了只剥头尾）。语法那一层要 tree-sitter，
+/// 那是换依赖的大事，不在这一格里许愿。
+pub(crate) fn changed_spans(a: &str, b: &str) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    // 1) 公共前缀 / 后缀，按字节找、再退到字符边界（中文一行里也不是没有）。
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let mut p = 0;
+    while p < ab.len() && p < bb.len() && ab[p] == bb[p] {
+        p += 1;
+    }
+    while p > 0 && !(a.is_char_boundary(p) && b.is_char_boundary(p)) {
+        p -= 1;
+    }
+    let (mut ae, mut be) = (ab.len(), bb.len());
+    while ae > p && be > p && ab[ae - 1] == bb[be - 1] {
+        ae -= 1;
+        be -= 1;
+    }
+    while (ae < ab.len() || be < bb.len()) && !(a.is_char_boundary(ae) && b.is_char_boundary(be)) {
+        ae += 1;
+        be += 1;
+    }
+    let (am, bm) = (&a[p..ae], &b[p..be]);
+    if am.is_empty() && bm.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    // 2) 中段按词对齐。词太多（压缩过的一行）就不排 LCS：整段都是改动，说得过去也画得动。
+    let at = tokens(am);
+    let bt = tokens(bm);
+    let mk = |spans: Vec<(usize, usize)>, base: usize| -> Vec<(usize, usize)> {
+        merge(spans.into_iter().map(|(s, e)| (s + base, e + base)).collect())
+    };
+    if at.len() * bt.len() > 40_000 {
+        return (mk(vec![(0, am.len())], p), mk(vec![(0, bm.len())], p));
+    }
+    let (au, bu) = lcs_unmatched(am, &at, bm, &bt);
+    (mk(unmatched_spans(&at, &au), p), mk(unmatched_spans(&bt, &bu), p))
+}
+
+/// 画的时候要的那一份：`changed_spans` 之外再退一步——一行里**八成以上**都改了，
+/// 就当整行换掉，不标词（深底是给「只动几个字」看的，全深等于把两种信号糊成一种）。
+pub(crate) fn line_marks(a: &str, b: &str) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    let (dm, am) = changed_spans(a, b);
+    let heavy = |m: &[(usize, usize)], len: usize| -> bool {
+        let sum: usize = m.iter().map(|(s, e)| e - s).sum();
+        len > 0 && sum * 5 >= len * 4
+    };
+    let keep = |m: Vec<(usize, usize)>, len: usize| if heavy(&m, len) { Vec::new() } else { m };
+    let (dl, al) = (a.len(), b.len());
+    (keep(dm, dl), keep(am, al))
+}
+
+/// 一段正文切成「词」：字母/数字/下划线连成一条，空白连成一条，其余每个字符各一条。
+/// 空白单独成词才不会被算进改动里——缩进变一格不该把整行点红。
+fn tokens(s: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let word = c.is_alphanumeric() || c == '_';
+        let space = c.is_whitespace() && !word;
+        let mut j = i + c.len_utf8();
+        while let Some(&(k, d)) = it.peek() {
+            let same = if word {
+                d.is_alphanumeric() || d == '_'
+            } else if space {
+                d.is_whitespace()
+            } else {
+                false
+            };
+            if !same {
+                break;
+            }
+            j = k + d.len_utf8();
+            it.next();
+        }
+        out.push((i, j));
+    }
+    out
+}
+
+/// 两侧词序列的最长公共子序列，返回**各自没被对上**的词下标（`true` = 改动）。
+/// `n*m` 封顶在调用方，这里就是一张 `u32` 表，几 KB。
+fn lcs_unmatched(
+    a: &str,
+    at: &[(usize, usize)],
+    b: &str,
+    bt: &[(usize, usize)],
+) -> (Vec<bool>, Vec<bool>) {
+    let (n, m) = (at.len(), bt.len());
+    let eq = |i: usize, j: usize| a[at[i].0..at[i].1] == b[bt[j].0..bt[j].1];
+    let w = m + 1;
+    let mut dp = vec![0u32; (n + 1) * w];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * w + j] = if eq(i, j) {
+                dp[(i + 1) * w + j + 1] + 1
+            } else {
+                dp[(i + 1) * w + j].max(dp[i * w + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    let (mut ua, mut ub) = (vec![true; n], vec![true; m]);
+    while i < n && j < m {
+        if eq(i, j) {
+            ua[i] = false;
+            ub[j] = false;
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * w + j] >= dp[i * w + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    (ua, ub)
+}
+
+/// 没对上的词拼成字节区间（相邻的并成一条，改三个字就是一条底，不是三条）。
+fn unmatched_spans(toks: &[(usize, usize)], unmatched: &[bool]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (k, t) in toks.iter().enumerate() {
+        if !unmatched[k] {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if last.1 == t.0 => last.1 = t.1,
+            _ => out.push(*t),
+        }
+    }
+    out
+}
+
+/// 几条区间并成不重叠的几条（前缀/后缀剥出来的中段和词级区间可能挨着）。
+fn merge(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    spans.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in spans {
+        match out.last_mut() {
+            Some(last) if last.1 >= s => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
 }

@@ -128,6 +128,91 @@ fn home_provider(snap: &Snapshot) -> Option<(&'static str, String, String)> {
     Some((host.label(), repo.path, remote))
 }
 
+/// 首页分组那一层：**组只有一层、没有组表**，名字完全靠成员挂着（`repos.group_name`
+/// 就是全部）。排好序、去重；空串（未分组）不在这张名单里——它单独一桶，永远排最后。
+pub(crate) fn home_groups(repos: &[Repo]) -> Vec<String> {
+    let mut out: Vec<String> = repos
+        .iter()
+        .filter(|r| !r.group_name.is_empty())
+        .map(|r| r.group_name.clone())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 首页里一条仓库卡 + 它那套右键菜单。抽成函数是因为同一张卡要画两处（有名分组里一遍、
+/// 未分组那一桶一遍），复制两份菜单迟早会改漏一边。
+///
+/// 回调跑在 `CentralPanel` 的闭包里，`self` 正被借走，所以出口只有那三个 out-param：
+/// 打开哪一本、要发哪条动作、要不要弹「新建分组」那张卡。
+#[allow(clippy::too_many_arguments)]
+fn home_repo_row(
+    ui: &mut egui::Ui,
+    r: &Repo,
+    note: &str,
+    is_current: bool,
+    groups: &[String],
+    open_repo: &mut Option<String>,
+    action: &mut Option<Action>,
+    new_group: &mut Option<Modal>,
+    drag: &mut Option<String>,
+) {
+    let hit = home_repo_card(ui, &r.name, &r.path, note, is_current);
+    // 两个布尔先取出来：`context_menu` 之后才问的话，借/移的顺序会跟着 egui 的签名变。
+    let (open, remove) = (hit.open, hit.remove);
+    if hit.response.drag_started() {
+        *drag = Some(r.path.clone());
+    }
+    if hit.response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+    hit.response.context_menu(|ui| {
+        ui.set_min_width(180.0);
+        if ui.button(tr!("打开", "Open")).clicked() {
+            *open_repo = Some(r.path.clone());
+            ui.close();
+        }
+        ui.separator();
+        // 已经在某个组里时，那个组名不出现在子菜单里（点它等于什么也没做）。
+        ui.menu_button(tr!("移动到分组", "Move to group"), |ui| {
+            let mut any = false;
+            for g in groups.iter().filter(|g| g.as_str() != r.group_name.as_str()) {
+                any = true;
+                if ui.button(g.as_str()).clicked() {
+                    *action = Some(Action::SetRepoGroup { path: r.path.clone(), group: g.clone() });
+                    ui.close();
+                }
+            }
+            if any {
+                ui.separator();
+            }
+            if ui.button(tr!("新建分组…", "New group…")).clicked() {
+                *new_group = Some(Modal::new_group(r.path.clone(), r.name.clone()));
+                ui.close();
+            }
+            if !r.group_name.is_empty()
+                && ui.button(tr!("移出分组", "Remove from group")).clicked()
+            {
+                *action = Some(Action::SetRepoGroup { path: r.path.clone(), group: String::new() });
+                ui.close();
+            }
+        });
+        ui.separator();
+        // 这一条**只动列表**，磁盘上的仓库不动，所以不摆在确认卡后面（同 `needs_confirm`）。
+        if ui.button(tr!("从列表移出", "Remove from list")).clicked() {
+            *action = Some(Action::RemoveRepo(r.path.clone()));
+            ui.close();
+        }
+    });
+    if open {
+        *open_repo = Some(r.path.clone());
+    }
+    if remove {
+        *action = Some(Action::RemoveRepo(r.path.clone()));
+    }
+}
+
 impl Gitx {
     pub(crate) fn new() -> Self {
         let (tx, rx) = channel();
@@ -148,6 +233,8 @@ impl Gitx {
         let prefs = Prefs::load(conn.as_ref());
         // 列宽要在 `conn` 被移进结构体**之前**读出来，理由同上（`Prefs::load` 那一行）。
         let log_cols = ColW::load(conn.as_ref());
+        // 折叠状态同理：它也要在构造之前从那张表里读出来。
+        let collapsed_groups = load_collapsed(conn.as_ref());
         let mut app = Gitx {
             conn,
             repos,
@@ -160,6 +247,7 @@ impl Gitx {
             file: None,
             diff: Vec::new(),
             diff_rows: Vec::new(),
+            diff_marks: Default::default(),
             collapsed: std::collections::HashSet::new(),
             diff_search: String::new(),
             diff_cols: 0,
@@ -214,9 +302,14 @@ impl Gitx {
             last_branch: String::new(),
             remote_open: default_remote_open(),
             remote_all: Vec::new(),
+            collapsed_groups,
+            home_drag: None,
             tx,
             rx,
         };
+        // 库里可能还留着已经不存在的组（仓库被另一次会话 / 另一个客户端删掉了）的折叠键：
+        // 开窗先对一遍，免得以后真出现同名的组时它一出生就是折着的。
+        app.prune_collapsed_groups();
         // 上次开过的仓库直接恢复（存在 core 那张 settings 表里，和 React 版共用同一份）。
         // 偏好卡上那枚开关关掉之后，这条路整个不走——不是「恢复后再关掉」。
         if app.restore_last {
@@ -250,6 +343,16 @@ impl Gitx {
                 .unwrap_or_else(|| root.clone());
             if let Some(c) = &self.conn {
                 let _ = db::add_repo(c, &root, &name);
+                // 这一本可能**本来就在库里**、只是刚被从首页移出列表：它的分组和
+                // 「上次取过」都还挂着，内存里那一行不能拍成空组。整份重读一次——
+                // 数据库是这列书签唯一的事实来源。
+                if let Ok(list) = db::list_repos(c) {
+                    if list.iter().any(|r| r.path == root) {
+                        self.repos = list;
+                        self.open(&root);
+                        return true;
+                    }
+                }
             }
             self.repos.push(Repo {
                 id: None,
@@ -264,8 +367,121 @@ impl Gitx {
         true
     }
 
+    /// 从首页那列书签里移出一本仓库。**只删列表里那一行**：磁盘上的仓库一个字不动，
+    /// `recent_open` 由 `db::remove_repo` 一起清掉（留着就是一行点开必定失败的死路径）。
+    /// 移掉的如果正是**当前打开**的那一本，就把当前视图也放掉——首页上已经没有它的卡，
+    /// 顶栏还挂着一枚 tab 只会让人以为没删掉。
+    pub(crate) fn remove_repo(&mut self, path: &str) {
+        if let Some(c) = &self.conn {
+            if let Err(e) = db::remove_repo(c, path) {
+                self.note = Some(tr!(
+                    format!("从列表移出失败：{e}"),
+                    format!("Could not remove it from the list: {e}")
+                ));
+                return;
+            }
+        }
+        self.repos.retain(|r| r.path != path);
+        if self.repo.as_deref() == Some(path) {
+            self.repo = None;
+            self.snap = None;
+            self.home = true;
+        }
+        self.note = Some(tr!(
+            format!("已从列表移出：{path}（仓库文件没动）"),
+            format!("Removed from the list: {path} (the repository files stay)")
+        ));
+        self.prune_collapsed_groups();
+    }
+
+    /// 把一本仓库放进某个分组；空串 = 移出分组、回「未分组」。
+    /// 内存那一份和 `repos.group_name` 一起改：首页是从 `self.repos` 画的，
+    /// 只落库不落内存要等下一次启动才看得见。
+    pub(crate) fn set_repo_group(&mut self, path: &str, group: &str) {
+        let group = group.trim();
+        let unchanged = match self.repos.iter().find(|r| r.path == path) {
+            // 这一行不在书签里：没有可挪的东西，写库只会留下一条无处可读的 UPDATE。
+            None => return,
+            Some(r) => r.group_name == group,
+        };
+        if unchanged {
+            return;
+        }
+        if let Some(c) = &self.conn {
+            if let Err(e) = db::set_repo_group(c, path, group) {
+                self.note = Some(tr!(
+                    format!("分组没改成：{e}"),
+                    format!("Could not change the group: {e}")
+                ));
+                return;
+            }
+        }
+        if let Some(r) = self.repos.iter_mut().find(|r| r.path == path) {
+            r.group_name = group.to_owned();
+        }
+        self.prune_collapsed_groups();
+    }
+
+    /// 整组改名；`to` 给空串 = 解散这一组，成员回「未分组」。
+    /// 目标名撞上另一个已有组就是一次合并（`db::rename_group` 一条 UPDATE 挪走全部成员），
+    /// 这里不额外拦——组只是成员身上的一格标签。
+    pub(crate) fn rename_group(&mut self, from: &str, to: &str) {
+        let to = to.trim();
+        if from == to {
+            return;
+        }
+        if let Some(c) = &self.conn {
+            if let Err(e) = db::rename_group(c, from, to) {
+                self.note = Some(tr!(
+                    format!("分组没改成：{e}"),
+                    format!("Could not rename the group: {e}")
+                ));
+                return;
+            }
+        }
+        for r in &mut self.repos {
+            if r.group_name == from {
+                r.group_name = to.to_owned();
+            }
+        }
+        // 整组改名时，折叠状态跟着走：折着的「旧名」到新名下还是折着的。
+        // 改名前后组还在、条数不变，`prune` 的「长度变了才存」抓不到，所以这里自己落一次。
+        let mut moved = false;
+        if let Some(i) = self.collapsed_groups.iter().position(|k| *k == group_key(from)) {
+            self.collapsed_groups.remove(i);
+            if !to.is_empty() {
+                self.collapsed_groups.push(group_key(to));
+            }
+            moved = true;
+        }
+        self.prune_collapsed_groups();
+        if moved {
+            self.persist_collapsed();
+        }
+    }
+
+    /// 折叠记的是组名，组没了（最后一本移走 / 整组解散）就要把那条键一并丢掉：
+    /// 留着的话，以后再有同名的组会一出生就是折着的。
+    fn prune_collapsed_groups(&mut self) {
+        let before = self.collapsed_groups.len();
+        self.collapsed_groups
+            .retain(|k| self.repos.iter().any(|r| &group_key(&r.group_name) == k));
+        if self.collapsed_groups.len() != before {
+            self.persist_collapsed();
+        }
+    }
+
+    /// 折叠状态整份重写（同列宽 `ColW::save`）：一次只折 / 摊一组，但写进去的是
+    /// **整个数组**，不会留下「改了一半」的中间态。
+    fn persist_collapsed(&self) {
+        save_collapsed(self.conn.as_ref(), &self.collapsed_groups);
+    }
+
     pub(crate) fn open(&mut self, path: &str) {
         self.repo = Some(path.to_string());
+        // 打开仓库 = 离开首页。正在拖的那一张也跟着作废：它属于首页，离开了就不该
+        // 在回来时还粘在指针上。
+        self.home_drag = None;
         // 打开仓库 = 离开首页。点仓库 tab、添加仓库、克隆回来都汇到这一条路上，
         // 所以在入口处翻这一位，而不是在每个调用点各写一遍。
         self.home = false;
@@ -278,6 +494,7 @@ impl Gitx {
         self.file = None;
         self.diff.clear();
         self.diff_rows.clear();
+        self.diff_marks.borrow_mut().clear();
         self.collapsed.clear();
         self.diff_search.clear();
         self.patch_label.clear();
@@ -799,6 +1016,23 @@ impl Gitx {
                 let path = path.clone();
                 return self.add_repo(&path);
             }
+            // 首页那列书签与分组：改的只是 `repos` 表，不碰任何仓库的工作区。放在
+            // `repo` 守卫之前，是因为首页本来就可能还没有「当前仓库」。
+            Action::RemoveRepo(path) => {
+                let path = path.clone();
+                self.remove_repo(&path);
+                return true;
+            }
+            Action::SetRepoGroup { path, group } => {
+                let (path, group) = (path.clone(), group.clone());
+                self.set_repo_group(&path, &group);
+                return true;
+            }
+            Action::RenameGroup { from, to } => {
+                let (from, to) = (from.clone(), to.clone());
+                self.rename_group(&from, &to);
+                return true;
+            }
             _ => {}
         }
         // 到不了动作那一格，但这是「这一步没被接住」的第二种说法：手上没仓库，
@@ -952,6 +1186,7 @@ impl Gitx {
                 // 用 `Err` 而不是 `unreachable!`，因为线程里 panic 会把 `tx` 一起带走，
                 // `busy` 就永远没人落了——报错至少把牌子落回工作区。
                 Action::Clone { .. } | Action::Init { .. } | Action::AddExisting { .. }
+                | Action::RemoveRepo(_) | Action::SetRepoGroup { .. } | Action::RenameGroup { .. }
                 | Action::Archive(_) => Err(
                     GitxError::Other(tr!(
                         "开仓库和归档那几条不该走到这条路上（act 的守卫被挪了）",
@@ -1617,19 +1852,7 @@ impl Gitx {
                 }
                 Msg::Patch { repo, seq, label, lines } => {
                     if self.repo.as_deref() == Some(repo.as_str()) && seq == self.seq {
-                        // 横向可滚宽度只在这里算一次：差异区每帧问一遍就是给 28 875 行的补丁
-                        // 每帧重扫一遍字符。
-                        self.diff_cols = lines.iter().map(|l| columns(&l.text)).max().unwrap_or(0);
-                        self.diff = lines;
-                        // 折叠状态跟着补丁重来：上一份补丁的第 3 个文件，和这一份的第 3 个文件
-                        // 不是同一个文件；把折叠留着会让用户打开新差异就少了一块。
-                        self.collapsed.clear();
-                        // 搜索框也清空：上一份补丁的词对着这一份多半一个字都不命中，
-                        // 留着会让人打开新差异先看到「没有匹配的行」。
-                        self.diff_search.clear();
-                        self.diff_rows = (0..self.diff.len()).collect();
-                        self.patch_label = label;
-                        self.busy = false;
+                        self.set_patch(lines, label);
                     }
                 }
                 Msg::FileLog { repo, seq, path, entries } => {
@@ -1922,6 +2145,8 @@ impl Gitx {
         let mut pick: Option<String> = None;
         let mut want_add = false;
         let mut want_home = false;
+        // 顶栏 tab 右键的「从列表移出」：和首页那张卡同一条动作，同一条出口。
+        let mut tab_action: Option<Action> = None;
         let current = self.repo.clone();
         let repos = self.repos.clone();
         // 分支那一格拆成两段：名字是次要灰，`↑n ↓m` 是主色 + 真字重（预览稿 `.branch-chip b`）。
@@ -1965,11 +2190,25 @@ impl Gitx {
                         fit_header_tabs(&tab_widths, (band_w - right_w - fixed_w).max(0.0), more_tab_width(ui));
                     // 「首页」固定在仓库 tab 的**左边**，不跟着书签列表滚。选中它时仓库 tab
                     // 全部回到未选中态；点任一仓库 tab 就离开首页（`open()` 翻这一位）。
-                    if repo_tab(ui, home_tab(), self.home) {
+                    if repo_tab(ui, home_tab(), self.home).clicked() {
                         want_home = true;
                     }
                     for r in repos.iter().take(kept) {
-                        if repo_tab(ui, &r.name, !self.home && current.as_deref() == Some(r.path.as_str())) {
+                        let tab = repo_tab(ui, &r.name, !self.home && current.as_deref() == Some(r.path.as_str()));
+                        // 右键那一格和首页卡片同一个出口：只删书签、不动磁盘。
+                        tab.context_menu(|ui| {
+                            ui.set_min_width(160.0);
+                            if ui.button(tr!("打开", "Open")).clicked() {
+                                pick = Some(r.path.clone());
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(tr!("从列表移出", "Remove from list")).clicked() {
+                                tab_action = Some(Action::RemoveRepo(r.path.clone()));
+                                ui.close();
+                            }
+                        });
+                        if tab.clicked() {
                             pick = Some(r.path.clone());
                         }
                     }
@@ -2031,6 +2270,9 @@ impl Gitx {
         }
         if want_home {
             self.home = true;
+        }
+        if let Some(a) = tab_action {
+            self.land(Intent { act: Some(a), ..Default::default() });
         }
         if let Some(p) = pick {
             self.open(&p);
@@ -2652,6 +2894,16 @@ impl Gitx {
         let mut want_add = false;
         let mut want_clone = false;
         let mut browse: Option<String> = None;
+        // 首页这列书签的三种改动都只碰 `repos` 表，不碰工作区。和其余面板同一条路：
+        // 这些回调跑在 `CentralPanel` 的闭包里，那时 `self` 正被借走，只能把话递出来。
+        let mut shelf_action: Option<Action> = None;
+        let mut new_group: Option<Modal> = None;
+        let mut rename_group_from: Option<String> = None;
+        // 折叠、拖拽都记在 `self` 上（跨帧），闭包里只读一份、把「这一帧发生了什么」递出来。
+        let collapsed = self.collapsed_groups.clone();
+        let mut dragging = self.home_drag.clone();
+        let mut toggle_group: Option<String> = None;
+        let mut drop_targets: Vec<(String, Rect)> = Vec::new();
 
         let repos = self.repos.clone();
         let current = self.repo.clone();
@@ -2745,14 +2997,120 @@ impl Gitx {
                                         .color(TEXT_MUTED),
                                 );
                             } else {
+                                // 卡与卡之间就靠这一档 `item_spacing`：卡片自己 `allocate_space`
+                                // 一整块，间距由布局加，不在卡里补 add_space（补了就变两倍）。
+                                // 画完这一段要还原，后面「代码托管」那几行仍用全局节奏。
+                                let gap_y = ui.spacing().item_spacing.y;
                                 ui.spacing_mut().item_spacing.y = HOME_CARD_GAP;
-                                for r in &repos {
-                                    let is_current = current.as_deref() == Some(r.path.as_str());
-                                    let note = if is_current { current_note.as_str() } else { "" };
-                                    if home_repo_card(ui, &r.name, &r.path, note, is_current) {
-                                        open_repo = Some(r.path.clone());
+                                // 组只有一层、没有组表：名单从成员身上现数（见 `home_groups`）。
+                                // 有组时按「排好序的名组 → 未分组」摆；一个组都没有时整列保持
+                                // 平铺，和以前逐像素一样——分组是仓库多起来之后才需要的那一层。
+                                let groups = home_groups(&repos);
+                                for g in &groups {
+                                    let members: Vec<&Repo> =
+                                        repos.iter().filter(|r| &r.group_name == g).collect();
+                                    let key = group_key(g);
+                                    let folded = collapsed.iter().any(|k| k == &key);
+                                    // 「松手会不会落在这儿」要在组头画出来**之前**算：
+                                    // `home_group_row` 是自绘的，先画完再铺底就盖在字上了。
+                                    let expected = Rect::from_min_size(
+                                        ui.available_rect_before_wrap().min,
+                                        vec2(ui.available_width(), HOME_GROUP_H),
+                                    );
+                                    let hot = dragging.is_some() && ui.rect_contains_pointer(expected);
+                                    let head = home_group_row(ui, g, members.len(), folded, hot);
+                                    drop_targets.push((g.clone(), head.rect));
+                                    if head.clicked() {
+                                        toggle_group = Some(key);
+                                    }
+                                    head.context_menu(|ui| {
+                                        ui.set_min_width(180.0);
+                                        if ui.button(tr!("重命名分组…", "Rename group…")).clicked() {
+                                            rename_group_from = Some(g.clone());
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .button(tr!("解散分组（成员回到未分组）", "Ungroup (members go back to ungrouped)"))
+                                            .clicked()
+                                        {
+                                            shelf_action = Some(Action::RenameGroup {
+                                                from: g.clone(),
+                                                to: String::new(),
+                                            });
+                                            ui.close();
+                                        }
+                                    });
+                                    if folded {
+                                        continue;
+                                    }
+                                    for r in members {
+                                        let is_current = current.as_deref() == Some(r.path.as_str());
+                                        let note = if is_current { current_note.as_str() } else { "" };
+                                        home_repo_row(
+                                            ui,
+                                            r,
+                                            note,
+                                            is_current,
+                                            &groups,
+                                            &mut open_repo,
+                                            &mut shelf_action,
+                                            &mut new_group,
+                                            &mut dragging,
+                                        );
                                     }
                                 }
+                                // 未分组那一桶永远排在最后，且**只在有组时**才画标题：
+                                // 一个组都没有的时候整列还是原来的平铺列表（折叠也无从谈起）。
+                                let loose: Vec<&Repo> =
+                                    repos.iter().filter(|r| r.group_name.is_empty()).collect();
+                                if !loose.is_empty() && groups.is_empty() {
+                                    for r in loose {
+                                        let is_current = current.as_deref() == Some(r.path.as_str());
+                                        let note = if is_current { current_note.as_str() } else { "" };
+                                        home_repo_row(
+                                            ui,
+                                            r,
+                                            note,
+                                            is_current,
+                                            &groups,
+                                            &mut open_repo,
+                                            &mut shelf_action,
+                                            &mut new_group,
+                                            &mut dragging,
+                                        );
+                                    }
+                                } else if !loose.is_empty() {
+                                    let key = group_key("");
+                                    let folded = collapsed.iter().any(|k| k == &key);
+                                    let expected = Rect::from_min_size(
+                                        ui.available_rect_before_wrap().min,
+                                        vec2(ui.available_width(), HOME_GROUP_H),
+                                    );
+                                    let hot = dragging.is_some() && ui.rect_contains_pointer(expected);
+                                    let head = home_group_row(ui, group_title(""), loose.len(), folded, hot);
+                                    drop_targets.push((String::new(), head.rect));
+                                    if head.clicked() {
+                                        toggle_group = Some(key);
+                                    }
+                                    if !folded {
+                                        for r in loose {
+                                            let is_current = current.as_deref() == Some(r.path.as_str());
+                                            let note = if is_current { current_note.as_str() } else { "" };
+                                            home_repo_row(
+                                                ui,
+                                                r,
+                                                note,
+                                                is_current,
+                                                &groups,
+                                                &mut open_repo,
+                                                &mut shelf_action,
+                                                &mut new_group,
+                                                &mut dragging,
+                                            );
+                                        }
+                                    }
+                                }
+                                ui.spacing_mut().item_spacing.y = gap_y;
                             }
                             // 少量 B：当前仓库能认出是哪一家代码托管，就把那句 `GitHub · owner/repo`
                             // 摆出来，并给一个**真的能用**的「在浏览器打开」。PR/CI 那些详细 B
@@ -2795,6 +3153,30 @@ impl Gitx {
                 );
             });
 
+        // 拖拽落点：松手那一帧指针压在哪个组头上，就把拖着的那一本放进那一组。
+        // `drop_targets` 是这一帧画出来的组头矩形，和 `interact_pos` 同一套屏幕坐标。
+        if dragging.is_some() && ui.input(|i| i.pointer.any_released()) {
+            let path = dragging.take();
+            let at = ui.input(|i| i.pointer.interact_pos());
+            if let (Some(path), Some(at)) = (path, at) {
+                if let Some((group, _)) = drop_targets.iter().find(|(_, r)| r.contains(at)) {
+                    shelf_action = Some(Action::SetRepoGroup { path, group: group.clone() });
+                }
+            }
+        }
+        self.home_drag = dragging;
+        // 点组头 = 折起 / 摊开。存的是键不是下标：组按名排序，仓库一挪位次就变。
+        if let Some(key) = toggle_group {
+            match self.collapsed_groups.iter().position(|k| k == &key) {
+                Some(i) => {
+                    self.collapsed_groups.remove(i);
+                }
+                None => self.collapsed_groups.push(key),
+            }
+            // 折 / 摊一下就落库：下一次开窗要还是这一副样子（同列宽松手即存）。
+            self.persist_collapsed();
+        }
+
         if want_add {
             self.show_modal(Modal::add_repo());
         }
@@ -2805,6 +3187,16 @@ impl Gitx {
         }
         if let Some(path) = open_repo {
             self.open(&path);
+        }
+        // 书签与分组：动作走 `land`（和其余面板同一条出口），两张要填名字的卡累积到这一帧末尾。
+        if let Some(a) = shelf_action {
+            self.land(Intent { act: Some(a), ..Default::default() });
+        }
+        if let Some(from) = rename_group_from {
+            self.show_modal(Modal::rename_group(from));
+        }
+        if let Some(m) = new_group {
+            self.show_modal(m);
         }
         if let Some(remote) = browse {
             self.act(Action::BrowseRemote(remote));
@@ -3537,22 +3929,57 @@ impl Gitx {
                     p.text(r.right_center(), Align2::RIGHT_CENTER, text, font.clone(), TEXT_MUTED);
                 }
                 let x = rect.min.x + NO_W * 2.0 + 6.0;
-                let rich = match line.kind {
+                let text = line.text.as_str();
+                // 配对行的「词级」改动：整行浅底之外，把真正改掉的那几个字再垫一层深底
+                // （omnidiff 那一格的做法）。配不上对的增/删行、上下平行、hunk 头都没有这一层。
+                //
+                // 一次算完就记在 `diff_marks` 里：切词 + 排 LCS 是补丁级的事，不该跟着
+                // 每帧的滚动重来。缓存按**整份补丁的下标**存，所以折叠、搜索都不影响它，
+                // 只有换补丁（`set_patch`）才整份作废。
+                let pair_marks = match (line.kind, line.pair) {
+                    (Kind::Add | Kind::Del, Some(other)) => {
+                        let mut cache = self.diff_marks.borrow_mut();
+                        match cache.get(&rows[r]) {
+                            Some(m) => m.clone(),
+                            None => {
+                                let (d, a) = if line.kind == Kind::Del {
+                                    (text, lines[other].text.as_str())
+                                } else {
+                                    (lines[other].text.as_str(), text)
+                                };
+                                // 行首那个 `+`/`-` 不属于内容，不进词对齐；区间回来时再加一个字节补上。
+                                let (dm, am) = line_marks(&d[1..], &a[1..]);
+                                let own = if line.kind == Kind::Del { dm } else { am };
+                                let own: std::sync::Arc<[(usize, usize)]> = std::sync::Arc::from(
+                                    own.into_iter().map(|(s, e)| (s + 1, e + 1)).collect::<Vec<_>>(),
+                                );
+                                cache.insert(rows[r], own.clone());
+                                own
+                            }
+                        }
+                    }
+                    _ => std::sync::Arc::from(Vec::<(usize, usize)>::new()),
+                };
+                let (ink, mark) = match line.kind {
+                    Kind::Add => (ADD_FG, Some(ADD_MARK)),
+                    Kind::Del => (DEL_FG, Some(DEL_MARK)),
                     // hunk 头在 `layout`（工作线程）里就已经翻成人话了，帧里只管画。
                     // 这儿原来还带一份自己的翻译，两条规则各写一遍——见 `a_hunk_row_reads_as_a_block_number_and_line_range`。
-                    Kind::Hunk => RichText::new(line.text.as_str()).font(font.clone()).color(TEXT_MUTED),
-                    // §3.1 的增/删两行是**连字一起染**（预览稿 `.dl.a`/`.dl.d` 同一条规则），
-                    // 不是只铺一条底色带、正文仍然黑。
-                    Kind::Add => RichText::new(line.text.as_str()).font(font.clone()).color(ADD_FG),
-                    Kind::Del => RichText::new(line.text.as_str()).font(font.clone()).color(DEL_FG),
-                    _ => RichText::new(line.text.as_str()).font(font.clone()).color(fg),
+                    Kind::Hunk => (TEXT_MUTED, None),
+                    _ => (fg, None),
                 };
                 // 文字那一格只按**看得见**的宽度申请（和 hunk 按钮同一个道理：跟着
                 // 内容右缘走会跑到屏幕外）。`.extend()` 不是 `.truncate()`：申请窄了
                 // 也不许把尾巴收成三个点——尾巴要靠横向滚出来，省略号等于谎报「没有了」。
                 let visible_right = ui.clip_rect().right();
                 put_left(ui, band(rect, x, (visible_right - x).max(40.0), th), |ui| {
-                    ui.add(Label::new(rich).extend());
+                    // 有词级区间才走 `LayoutJob`（垫底要分段）；其余行仍走 `RichText`，
+                    // 少一次 job 组装，判据里看到的也还是那一条 galley。
+                    let w = match mark.filter(|_| !pair_marks.is_empty()) {
+                        Some(mark) => egui::WidgetText::from(diff_line_job(text, pair_marks.as_ref(), font.clone(), ink, mark)),
+                        None => egui::WidgetText::from(RichText::new(text).font(font.clone()).color(ink)),
+                    };
+                    ui.add(Label::new(w).extend());
                 });
                 // 参考图把「暂存区块 / 放弃区块」钉在 hunk 头那一行的**右端**
                 // （x 977..1032、1041..1096，带右缘 1105），不是弹在鼠标底下——一直在，
@@ -3577,7 +4004,7 @@ impl Gitx {
                                 // 第一下只把按钮翻成「确认放弃」，仓库一个字节不动；
                                 // 第二下才真丢。见 `a_discard_needs_two_clicks`。
                                 if armed {
-                                    fired = Some(Action::DiscardHunk { path: path.clone(), hunk: n });
+                                    fired = Some(Action::DiscardHunk { path: path.to_string(), hunk: n });
                                     disarm = true;
                                 } else {
                                     arm = Some(Some(n));
@@ -3593,9 +4020,9 @@ impl Gitx {
                         );
                         if hit_stage {
                             fired = Some(if staged {
-                                Action::UnstageHunk { path: path.clone(), hunk: n }
+                                Action::UnstageHunk { path: path.to_string(), hunk: n }
                             } else {
-                                Action::StageHunk { path: path.clone(), hunk: n }
+                                Action::StageHunk { path: path.to_string(), hunk: n }
                             });
                             disarm = true;
                         }
@@ -3615,8 +4042,8 @@ impl Gitx {
                         );
                         if hit_revert {
                             hit = Some(Action::RevertHunk {
-                                oid: oid.clone(),
-                                path: path.clone(),
+                                oid: oid.to_string(),
+                                path: path.map(str::to_string),
                                 hunk: n,
                             });
                         }
@@ -3703,6 +4130,26 @@ impl Gitx {
         }
     }
 
+    /// 一份新补丁落地。行、可见行、横向宽度、折叠与搜索全部重来，词级缓存也作废——
+    /// 这几件事必须同进同退：少清一样，下一份补丁就会带着上一份的折叠、搜索或者
+    /// 词级标记，而那些下标对这份补丁是别人的行。
+    pub(crate) fn set_patch(&mut self, lines: Vec<DiffLine>, label: String) {
+        // 横向可滚宽度只在这里算一次：差异区每帧问一遍就是给 28 875 行的补丁
+        // 每帧重扫一遍字符。
+        self.diff_cols = lines.iter().map(|l| columns(&l.text)).max().unwrap_or(0);
+        self.diff = lines;
+        // 折叠状态跟着补丁重来：上一份补丁的第 3 个文件，和这一份的第 3 个文件
+        // 不是同一个文件；把折叠留着会让用户打开新差异就少了一块。
+        self.collapsed.clear();
+        // 搜索框也清空：上一份补丁的词对着这一份多半一个字都不命中，
+        // 留着会让人打开新差异先看到「没有匹配的行」。
+        self.diff_search.clear();
+        self.diff_rows = (0..self.diff.len()).collect();
+        self.diff_marks.borrow_mut().clear();
+        self.patch_label = label;
+        self.busy = false;
+    }
+
     /// 按折叠与搜索重建可见行。只在状态变的那一下跑（点折叠 / 敲字 / 补丁落地），
     /// 不在帧里扫整份补丁：2.8 万行的补丁每帧过一遍，滚动立刻掉帧。
     ///
@@ -3724,8 +4171,12 @@ impl Gitx {
         }
         let mut files: HashSet<usize> = HashSet::new();
         let mut hunks: HashSet<(usize, usize)> = HashSet::new();
-        for l in &self.diff {
+        // 命中表先落一遍：`to_lowercase()` 是一行一次的小字符串分配，2.8 万行敲一个字
+        // 就是 2.8 万次；分两趟各判一次等于把它翻倍。第二趟只查表，不再碰正文。
+        let mut hit = vec![false; self.diff.len()];
+        for (i, l) in self.diff.iter().enumerate() {
             if matches!(l.kind, Kind::Add | Kind::Del | Kind::Ctx) && l.text.to_lowercase().contains(&q) {
+                hit[i] = true;
                 files.insert(l.file);
                 if let Some(h) = l.hunk {
                     hunks.insert((l.file, h));
@@ -3736,10 +4187,10 @@ impl Gitx {
             .diff
             .iter()
             .enumerate()
-            .filter(|(_, l)| match l.kind {
+            .filter(|(i, l)| match l.kind {
                 Kind::File => files.contains(&l.file),
                 Kind::Hunk => hunks.contains(&(l.file, l.hunk.unwrap_or(0))),
-                _ => l.text.to_lowercase().contains(&q),
+                _ => hit[*i],
             })
             .filter(|(_, l)| l.kind == Kind::File || !self.collapsed.contains(&l.file))
             .map(|(i, _)| i)
@@ -3749,9 +4200,11 @@ impl Gitx {
     /// 这一格差异能不能「只动一块」。返回 `(已暂存?, 路径)`——按钮的文案与动作方向全看那个
     /// `staged`。两种情况没有区块可动：某条提交的差异早就落库了；未跟踪文件在 `git diff`
     /// 里根本没有补丁（`working_patch` 回一句中文说明，抠不出 hunk）。
-    pub(crate) fn hunk_ops(&self) -> Option<(bool, String)> {
+    /// 借出路径而不是克隆：这一格每帧都要问一次（`diff_pane` 拿它决定 hunk 头右端
+    /// 摆哪几枚按钮），每帧克隆一个 `String` 是白送的分配——真正要动作时再 `to_owned`。
+    pub(crate) fn hunk_ops(&self) -> Option<(bool, &str)> {
         match &self.target {
-            Some(Target::Working { staged, path: Some(p), untracked: false }) => Some((*staged, p.clone())),
+            Some(Target::Working { staged, path: Some(p), untracked: false }) => Some((*staged, p.as_str())),
             _ => None,
         }
     }
@@ -3759,9 +4212,9 @@ impl Gitx {
     /// 这一格差异能不能「回滚区块」。只有**某条提交**的补丁有这一档：贮藏那一格是另一条
     /// 原文（`stash_patch`），把它的补丁反打回工作区等于替用户丢改动，不叫「回滚历史」。
     /// `path` 为 `None` = 整条提交的补丁，块号跨文件数，和 `hunk_ops` 那边同一套口径。
-    pub(crate) fn revert_ops(&self) -> Option<(String, Option<String>)> {
+    pub(crate) fn revert_ops(&self) -> Option<(&str, Option<&str>)> {
         match &self.target {
-            Some(Target::Commit { oid, path }) => Some((oid.clone(), path.clone())),
+            Some(Target::Commit { oid, path }) => Some((oid.as_str(), path.as_deref())),
             _ => None,
         }
     }

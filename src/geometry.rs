@@ -39,6 +39,7 @@ use crate::viewport;
             commit_files: Vec::new(),
             file: None,
             diff_rows: (0..diff.len()).collect(),
+            diff_marks: Default::default(),
             collapsed: Default::default(),
             diff_search: String::new(),
             diff,
@@ -63,6 +64,8 @@ use crate::viewport;
             // 原本那些钉死的数了。默认展开由 `the_origin_is_open_before_anyone_clicks_it` 单独验。
             remote_open: Vec::new(),
             remote_all: Vec::new(),
+            collapsed_groups: Vec::new(),
+            home_drag: None,
             // 夹具没有数据库（`conn: None`），这一格只影响 `open()` 之后要不要再去摸上一次那本；
             // 默认按 `Gitx::new` 里 `Prefs::load(None)` 的结果填 true，免得夹具自己造一个新默认。
             restore_last: true,
@@ -813,6 +816,27 @@ use crate::viewport;
             })
             .flatten()
             .unwrap_or_else(|| panic!("y {y:?} 里没有以「{label}」开头的文字"))
+    }
+
+    /// 一块文字被切成的几段，连每段的底色一起给（`LayoutJob` 的 `sections`）。
+    /// 词级改动那一层在形状层只有这一处看得见：底色不是画成一条 Rect，是 epaint 按
+    /// `TextFormat.background` 直接铺进文字的 mesh 里，`rounded()` 捞不到。
+    fn backgrounds(out: &egui::FullOutput, prefix: &str) -> Vec<(String, Color32)> {
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with(prefix) => Some(t),
+                _ => None,
+            })
+            .flat_map(|t| {
+                t.galley
+                    .job
+                    .sections
+                    .iter()
+                    .map(|s| (t.galley.job.text[s.byte_range.start.0..s.byte_range.end.0].to_owned(), s.format.background))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// 这一块文字用的**字号**。§4.1「图标按钮……图标 14px」和 §3.4 那四档层级里「字号」
@@ -1757,6 +1781,103 @@ use crate::viewport;
         assert!(leaks.is_empty(), "文件头混进正文：{leaks:?}");
     }
 
+    /// 词级改动只标**真正改掉的那几个字**：`+` 变 `-` 就只加深那一个字符，
+    /// 整行其余部分仍是浅底。这一格是 omnidiff 那类工具的核心卖点（“paints only the
+    /// parts that changed”）。
+    ///
+    /// 同时钉两件事：配对是 `layout` 里按「删一段 + 加一段」顺序做的；
+    /// 行首那个 `+`/`-` 不进词对齐（把前缀算进去，整行会从第 0 字节开始变色）。
+    #[test]
+    fn a_paired_line_marks_only_the_words_that_changed() {
+        const P: &str = "--- a/a.rs\n+++ b/a.rs\n@@ -1,1 +1,1 @@ fn parse\n-let x = a + b;\n+let x = a - b;\n";
+        let mut app = filled(1, &layout(P, false));
+        let out = frame(&mut app);
+        // 块头带上了 git 给的最近函数：只报行号的话，人还得自己去找这是哪个函数。
+        let t = texts(&out);
+        assert!(
+            t.iter().any(|(s, _)| s.contains("块 1： 行 1-1 · fn parse")),
+            "块头没带函数名：{:?}",
+            t.iter().map(|(s, _)| s).filter(|s| s.contains('块')).collect::<Vec<_>>()
+        );
+
+        let add = backgrounds(&out, "+let x");
+        let hot: Vec<&(String, Color32)> = add.iter().filter(|(_, bg)| *bg != Color32::TRANSPARENT).collect();
+        assert_eq!(hot.len(), 1, "加行上该只有一处深底：{add:?}");
+        assert_eq!(hot[0].0, "-", "加深的不是改掉的那个字符：{hot:?}");
+        assert_eq!(hot[0].1, ADD_MARK, "加行的深底不是 §3.1 的增色档");
+
+        let del = backgrounds(&out, "-let x");
+        let hot: Vec<&(String, Color32)> = del.iter().filter(|(_, bg)| *bg != Color32::TRANSPARENT).collect();
+        assert_eq!(hot.len(), 1, "删行上该只有一处深底：{del:?}");
+        assert_eq!(hot[0].0, "+", "加深的不是改掉的那个字符：{hot:?}");
+        assert_eq!(hot[0].1, DEL_MARK, "删行的深底不是 §3.1 的删色档");
+    }
+
+    /// 词对齐本身：公共头尾剥掉、中文按字符边界、只改缩进不算改字。
+    #[test]
+    fn changed_spans_strips_the_shared_head_and_tail() {
+        let (d, a) = changed_spans("let x = a + b;", "let x = a - b;");
+        assert_eq!(d, vec![(10, 11)], "删侧标的不是那个运算符");
+        assert_eq!(a, vec![(10, 11)], "加侧标的不是那个运算符");
+
+        let (d, a) = changed_spans("名称 = \"甲\"", "名称 = \"乙\"");
+        assert_eq!(&"名称 = \"甲\""[d[0].0..d[0].1], "甲", "中文被切在字符中间或标错");
+        assert_eq!(&"名称 = \"乙\""[a[0].0..a[0].1], "乙", "中文被切在字符中间或标错");
+        assert_eq!((d.len(), a.len()), (1, 1), "一整句只改一个字，该各只有一段");
+
+        // 一行几乎整行都换了：不标词——深底是给「只动几个字」看的。
+        let (d, a) = line_marks("fn alpha() {", "struct Beta;");
+        assert!(d.is_empty() && a.is_empty(), "整行换掉还标词：{d:?} {a:?}");
+
+        // 缩进变宽：删侧一个字节都没少（空），加侧只标那两格空白。
+        let (d, a) = changed_spans("foo()", "foo(  )");
+        assert!(d.is_empty(), "删侧没有少东西却也标了：{d:?}");
+        assert_eq!(a, vec![(4, 6)], "加侧标的不是那两格空白：{a:?}");
+    }
+
+    /// 词级标记**算一次就存住**：切词 + 排 LCS 是补丁级的事，不该跟着滚动每帧重来。
+    ///
+    /// 判据用一只假值当探针：先往缓存里塞一条明显不对的 `(0,1)`，再画一帧。
+    /// 如果帧里又现算一遍，假值会被真值盖掉（`-let x` 的真值是第 11 字节）；
+    /// 画出来的字底也会跟着假值走——第一格 `-` 被加深，那才是「用的是缓存」。
+    /// 换补丁之后缓存必须整份作废，不然新补丁的第 n 行会顶着旧补丁的标记。
+    #[test]
+    fn word_marks_are_cached_until_the_patch_changes() {
+        const P: &str = "--- a/a.rs\n+++ b/a.rs\n@@ -1,1 +1,1 @@\n-let x = a + b;\n+let x = a - b;\n";
+        let mut app = filled(1, &layout(P, false));
+        // 1 = 删行（0 是块头）。
+        app.diff_marks.borrow_mut().insert(1, std::sync::Arc::from(vec![(0usize, 1usize)]));
+        let out = frame(&mut app);
+        let probe = app.diff_marks.borrow().get(&1).cloned().expect("缓存里的探针没了");
+        assert_eq!(probe.as_ref(), &[(0, 1)], "画一帧就把已经算好的标记重算了");
+        let del = backgrounds(&out, "-let x");
+        let hot: Vec<&(String, Color32)> = del.iter().filter(|(_, bg)| *bg != Color32::TRANSPARENT).collect();
+        assert_eq!(hot.len(), 1, "没按缓存画：{del:?}");
+        assert_eq!(hot[0].0, "-", "没按缓存画（加深的不是探针指的那一格）：{hot:?}");
+
+        // 换一份补丁：缓存整份作废。
+        const Q: &str = "--- a/b.rs\n+++ b/b.rs\n@@ -1,1 +1,1 @@\n-fn a() {}\n+fn b() {}\n";
+        app.set_patch(layout(Q, false), "b.rs".to_owned());
+        assert!(app.diff_marks.borrow().is_empty(), "换了补丁，旧词级标记还留着");
+    }
+
+    /// 一段「删 k 行 + 加 m 行」按顺序配对，配到短的为止；离开这一段（上下文/块头）就断开。
+    #[test]
+    fn deleted_and_added_rows_are_paired_in_order_within_a_block() {
+        const P: &str = "@@ -1,3 +1,2 @@\n-a\n-b\n+A\n+B\n c\n";
+        let rows = layout(P, false);
+        // 0 = 块头，1..=2 删，3..=4 加，5 上下文。
+        assert_eq!(rows[1].pair, Some(3));
+        assert_eq!(rows[3].pair, Some(1));
+        assert_eq!(rows[2].pair, Some(4));
+        assert_eq!(rows[5].pair, None, "上下文行不该有配对的另一行");
+
+        const ONE: &str = "@@ -1,1 +1,1 @@\n-a\n+A\n";
+        let rows = layout(ONE, false);
+        assert_eq!(rows[1].pair, Some(2));
+        assert_eq!(rows[2].pair, Some(1));
+    }
+
     /// 同一句话的另一半：**新旧等长时不许带「（新 …）」**。
     /// 参考图那句就是光秃秃的「块 1： 行 569-575」，多带一段就成了我们自己的排版。
     /// 只测不等长那条的话，把 `if` 写成永远走 else 也照样绿——所以两条都得在。
@@ -2366,6 +2487,377 @@ use crate::viewport;
         assert!(click_text_exact(&mut app, "/other"), "点不到首页那张仓库卡");
         assert!(!app.home, "点了仓库卡还停在首页");
         assert_eq!(app.repo.as_deref(), Some("/other"), "点了仓库卡没换仓库");
+    }
+
+    /// 首页那张仓库卡右端那枚 ×：**只从列表里移出，不打开仓库**。
+    /// 用户报的正是「加进来的项目删不掉」——所以这一枚是常驻的，不是 hover 才现形。
+    #[test]
+    fn the_cross_on_a_home_card_removes_it_without_opening_it() {
+        let mut app = blank();
+        app.home = true;
+        app.repos = vec![Repo {
+            id: None,
+            path: "/r/comic".to_owned(),
+            name: "comic".to_owned(),
+            added_at: None,
+            last_fetched_at: None,
+            group_name: String::new(),
+        }];
+        let out = frame(&mut app);
+        assert!(visible_texts(&out).iter().any(|(s, _)| s == "comic"), "首页没画出那张仓库卡");
+        assert!(click_text_exact(&mut app, "×"), "首页卡片右端没有那枚 ×");
+        assert!(app.repos.is_empty(), "点了 ×，仓库还在列表里");
+        assert!(app.repo.is_none(), "点 × 把仓库打开了（那等于「删一个又开一个」）");
+        assert!(app.home, "点 × 之后离开了首页");
+    }
+
+    /// 移掉的正是**当前打开**的那一本：列表里没有它的卡了，顶栏也不该再挂着一枚 tab
+    /// 假装它还在。判据同时钉「工作区那一份快照也放掉」——只清 `repos` 的话，顶栏 tab
+    /// 还在、日志还在画，用户看到的是「没删掉」。
+    #[test]
+    fn removing_the_open_repo_from_the_home_list_drops_the_workspace_view() {
+        let mut app = loaded();
+        app.home = true;
+        app.repos = vec![Repo {
+            id: None,
+            path: "/fixture".to_owned(),
+            name: "gitx".to_owned(),
+            added_at: None,
+            last_fetched_at: None,
+            group_name: String::new(),
+        }];
+        assert!(click_text_exact(&mut app, "×"), "首页卡片右端没有那枚 ×");
+        assert!(app.repos.is_empty(), "点了 ×，仓库还在列表里");
+        assert!(app.repo.is_none(), "移出当前仓库之后它还是「当前仓库」");
+        assert!(app.snap.is_none(), "移出当前仓库之后快照还挂着，日志/状态栏照旧画它");
+        assert!(app.home, "移出之后没有回到首页");
+    }
+
+    /// 首页按 `repos.group_name` 分层：有名组按名字排、未分组（空串）单独一桶排最后。
+    /// 一个组都没有时整列保持平铺——「未分组」这一行只在真有组要区分时才画。
+    #[test]
+    fn the_home_list_splits_into_named_groups_with_ungrouped_last() {
+        let mut app = blank();
+        app.home = true;
+        app.repos = vec![
+            Repo { id: None, path: "/r/web".to_owned(), name: "web".to_owned(), added_at: None, last_fetched_at: None, group_name: "前端".to_owned() },
+            Repo { id: None, path: "/r/api".to_owned(), name: "api".to_owned(), added_at: None, last_fetched_at: None, group_name: "后端".to_owned() },
+            Repo { id: None, path: "/r/loose".to_owned(), name: "loose".to_owned(), added_at: None, last_fetched_at: None, group_name: String::new() },
+        ];
+        let out = frame(&mut app);
+        let vis = visible_texts(&out);
+        let y = |t: &str| {
+            // 顶栏的仓库 tab 也写着同样的名字（web / api），所以只在首页正文里找。
+            vis.iter()
+                .filter(|(_, r)| r.min.y > HEADER_H)
+                .find(|(s, _)| s == t)
+                .map(|(_, r)| r.min.y)
+                .unwrap_or_else(|| panic!("首页正文里没有「{t}」：{vis:?}"))
+        };
+        let (front, back, loose) = (y("前端"), y("后端"), y("未分组"));
+        assert!(front < back, "有名组没有按名字排序：前端 {front} / 后端 {back}");
+        assert!(back < loose, "「未分组」没有排在最后：后端 {back} / 未分组 {loose}");
+        // 成员挂在**自己那一组**的标题下面，不是全堆在最后。
+        let (web, api) = (y("web"), y("api"));
+        assert!(front < web && web < back, "web 没挂在「前端」下面：{front} / {web} / {back}");
+        assert!(back < api && api < loose, "api 没挂在「后端」下面：{back} / {api} / {loose}");
+
+        // 全部移出分组：一个组都没有，整列回到平铺，「未分组」标题跟着消失。
+        for r in &mut app.repos {
+            r.group_name.clear();
+        }
+        let out = frame(&mut app);
+        assert!(
+            !visible_texts(&out).iter().any(|(s, _)| s == "未分组"),
+            "一个组都没有时也画了「未分组」标题"
+        );
+    }
+
+    /// 分组的两条动作真的会重排首页：把仓库挪进一个组、再整组解散。
+    /// 走 `land`（和菜单同一条出口），不直接调方法——「菜单点下去没反应」正是要拦的那件事。
+    #[test]
+    fn moving_a_repo_into_a_group_and_dissolving_it_regroups_the_list() {
+        let mut app = blank();
+        app.home = true;
+        app.repos = vec![Repo {
+            id: None,
+            path: "/r/comic".to_owned(),
+            name: "comic".to_owned(),
+            added_at: None,
+            last_fetched_at: None,
+            group_name: String::new(),
+        }];
+        assert!(app.land(Intent {
+            act: Some(Action::SetRepoGroup { path: "/r/comic".to_owned(), group: "阅读".to_owned() }),
+            ..Default::default()
+        }));
+        assert_eq!(app.repos[0].group_name, "阅读");
+        let out = frame(&mut app);
+        let vis = visible_texts(&out);
+        assert!(vis.iter().any(|(s, _)| s == "阅读"), "挪进分组之后首页没有那个组头");
+        assert!(vis.iter().any(|(s, _)| s == "comic"), "挪进分组之后仓库卡消失了");
+        assert!(
+            !vis.iter().any(|(s, _)| s == "未分组"),
+            "未分组那一桶是空的，不该画出标题"
+        );
+
+        assert!(app.land(Intent {
+            act: Some(Action::RenameGroup { from: "阅读".to_owned(), to: String::new() }),
+            ..Default::default()
+        }));
+        assert_eq!(app.repos[0].group_name, "");
+        let out = frame(&mut app);
+        let vis = visible_texts(&out);
+        assert!(!vis.iter().any(|(s, _)| s == "阅读"), "解散之后「阅读」那个组头还在");
+        assert!(!vis.iter().any(|(s, _)| s == "未分组"), "没有组时还画了「未分组」标题");
+    }
+
+    /// 「新建分组」那张卡把打的字变成「把这一本放进去」那条动作；空名字和
+    /// 「未分组」都按不动——后者是空串在界面上的说法，真起一个同名组会出现两个「未分组」。
+    #[test]
+    fn a_new_group_name_becomes_a_move_action_but_the_reserved_one_does_not() {
+        let mut m = Modal::new_group("/r/comic".to_owned(), "comic".to_owned());
+        m.text = Some("阅读".to_owned());
+        match primary_action(&mut m) {
+            Some(Action::SetRepoGroup { path, group }) => {
+                assert_eq!(path, "/r/comic");
+                assert_eq!(group, "阅读");
+            }
+            _ => panic!("新建分组没有产出「把仓库放进这一组」那条动作"),
+        }
+        let mut m = Modal::new_group("/r/comic".to_owned(), "comic".to_owned());
+        m.text = Some(group_title("").to_owned());
+        assert!(primary_action(&mut m).is_none(), "「未分组」被当成了一个能起的组名");
+    }
+
+    /// 首页那一列卡的排版，三条一起钉：卡高恒为 `HOME_CARD_H`、同组两张卡之间正好
+    /// `HOME_CARD_GAP`、组头整行落在上一张卡下面而不是压进卡里、× 钉在卡的垂直中线上。
+    ///
+    /// 这四条互相牵着。旧写法让卡里的两行字（`Frame::show`）撑高度——14pt 那行 galley
+    /// 其实是 17 不是 13，卡就长到 73，而布局只前进 63.5，下一张卡叠上来 9.5，× 也跟着
+    /// 掉到卡底。所以这里量的是**画出来的矩形**，不是某一行文字——
+    /// 文字自己永远量不出「画得比占位高」这件事。
+    #[test]
+    fn home_cards_keep_their_height_and_gap_so_nothing_overlaps() {
+        let mut app = blank();
+        app.home = true;
+        app.repos = vec![
+            shelf_repo("api", "/Users/dev/9nmcenter/api", "9nm"),
+            shelf_repo("small", "/Users/dev/9nmcenter/small", "9nm"),
+            shelf_repo("Commic", "/Users/dev/Commic", ""),
+        ];
+        let out = frame(&mut app);
+        // 卡片底是整幅宽的那块圆角矩形；收一下高度，别的宽块（面板底）落不进来。
+        let mut cards: Vec<Rect> = rounded(&out)
+            .into_iter()
+            .map(|(_, r, _)| r)
+            .filter(|r| r.width() > 400.0 && r.height() < HOME_CARD_H + 4.0)
+            .collect();
+        cards.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+        assert_eq!(cards.len(), 3, "首页该有三张卡，实际 {}", cards.len());
+        for r in &cards {
+            assert!(
+                (r.height() - HOME_CARD_H).abs() < 0.5,
+                "卡高 {} 不是 {HOME_CARD_H}：卡里的内容又把卡片撑高了",
+                r.height()
+            );
+        }
+        // 同一个组里的两张卡：间距就是 `HOME_CARD_GAP`，不多不少（多出来是补了两遍）。
+        let gap = cards[1].min.y - cards[0].max.y;
+        assert!(
+            (gap - HOME_CARD_GAP).abs() < 0.5,
+            "同组两张卡的间距是 {gap}，不是 {HOME_CARD_GAP}"
+        );
+        // 组头在第二张卡和第三张卡之间，整行（高 `HOME_GROUP_H`）都要让开上面那张卡。
+        let head = visible_texts(&out)
+            .into_iter()
+            .find(|(t, _)| t == &group_title(""))
+            .map(|(_, r)| r)
+            .expect("首页没有「未分组」那行组头");
+        assert!(
+            head.center().y - HOME_GROUP_H / 2.0 >= cards[1].max.y + HOME_CARD_GAP - 0.5,
+            "组头压进了上一张卡：组头中线 {}，上一张卡底 {}",
+            head.center().y,
+            cards[1].max.y
+        );
+        assert!(
+            cards[2].min.y >= head.center().y + HOME_GROUP_H / 2.0,
+            "组头压进了下一张卡：组头中线 {}，下一张卡顶 {}",
+            head.center().y,
+            cards[2].min.y
+        );
+        // ×：每张卡一个，且落在卡的中线上、离右边 12 + 半个按钮宽的地方。
+        let crosses: Vec<Rect> =
+            visible_texts(&out).into_iter().filter(|(t, _)| t == "×").map(|(_, r)| r).collect();
+        assert_eq!(crosses.len(), 3, "三张卡该有三个 ×，实际 {}", crosses.len());
+        for r in &cards {
+            let x = crosses
+                .iter()
+                .find(|x| x.center().y > r.min.y && x.center().y < r.max.y)
+                .unwrap_or_else(|| panic!("这张卡上没有 ×：{r:?}"));
+            assert!(
+                (x.center().y - r.center().y).abs() <= 1.5,
+                "× 没有钉在卡的中线上：× 中线 {}，卡中线 {}",
+                x.center().y,
+                r.center().y
+            );
+        }
+    }
+
+    /// 一本挂在首页书架上的仓库（判据只关心名字 / 路径 / 组）。
+    fn shelf_repo(name: &str, path: &str, group: &str) -> Repo {
+        Repo {
+            id: None,
+            path: path.to_owned(),
+            name: name.to_owned(),
+            added_at: None,
+            last_fetched_at: None,
+            group_name: group.to_owned(),
+        }
+    }
+
+    /// 点组头 = 折起那一组：标题还在、计数还在，成员卡一张都不画；再点一下摊开。
+    /// 组没了（最后一本挪走）时折叠键要跟着走，否则以后同名的组会一出生就是折着的。
+    #[test]
+    fn clicking_a_home_group_header_folds_its_cards_away() {
+        let mut app = blank();
+        app.home = true;
+        app.repos = vec![shelf_repo("web", "/r/web", "前端"), shelf_repo("api", "/r/api", "后端")];
+        assert!(click_text_exact(&mut app, "前端"), "首页没有「前端」那行组头");
+        assert!(
+            app.collapsed_groups.iter().any(|k| k == &group_key("前端")),
+            "点了组头却没有记下折叠状态"
+        );
+        let vis = visible_texts(&frame(&mut app));
+        // 顶栏的仓库 tab 也写着 web / api，折叠只管首页正文，所以只看 y 在标题栏以下的。
+        let body = |t: &str| vis.iter().any(|(s, r)| s == t && r.center().y > HEADER_H);
+        assert!(!body("web"), "折叠之后成员卡还在画");
+        assert!(body("前端"), "折叠把组头也弄没了");
+        assert!(body("api"), "折叠一组把另一组也折了");
+
+        assert!(click_text_exact(&mut app, "前端"), "折起来之后再点组头没有反应");
+        let vis = visible_texts(&frame(&mut app));
+        assert!(vis.iter().any(|(s, r)| s == "web" && r.center().y > HEADER_H), "再点一下没有摊开");
+
+        // 把折着的那组里最后一本挪走：组消失，折叠键也得清掉。
+        assert!(click_text_exact(&mut app, "前端"));
+        assert!(app.land(Intent {
+            act: Some(Action::SetRepoGroup { path: "/r/web".to_owned(), group: String::new() }),
+            ..Default::default()
+        }));
+        assert!(
+            !app.collapsed_groups.iter().any(|k| k == &group_key("前端")),
+            "组已经没了，折叠键还留着"
+        );
+    }
+
+    /// 折叠不是一次会话的临时视线：折 / 摊一下立刻写进 `settings`（整份数组重写），
+    /// 下一次开窗按同一份读回来还是折着的。未分组那一桶的键是一个 NUL，JSON 转义之后
+    /// 也要能原样回来——单独钉这一格，是因为它是唯一一个不是「组名本身」的键。
+    #[test]
+    fn folding_a_group_is_written_to_settings_and_read_back_after_a_restart() {
+        let db_file = temp_db("collapsed");
+        let mut app = blank();
+        app.home = true;
+        app.conn = Some(db::open(db_file.to_str().expect("utf-8 路径")).expect("临时库"));
+        let shelf = vec![
+            shelf_repo("web", "/r/web", "前端"),
+            shelf_repo("api", "/r/api", "后端"),
+            shelf_repo("comic", "/r/comic", ""),
+        ];
+        app.repos = shelf.clone();
+        assert!(click_text_exact(&mut app, "前端"), "首页没有「前端」那行组头");
+        assert!(click_text_exact(&mut app, group_title("")), "首页没有「未分组」那行组头");
+        let stored = db::get_setting(app.conn.as_ref().unwrap(), KEY_HOME_COLLAPSED).ok().flatten();
+        let keys: Vec<String> =
+            serde_json::from_str(stored.as_deref().expect("折了没落库")).expect("落库的不是 JSON 数组");
+        assert_eq!(
+            keys,
+            vec![group_key("前端"), group_key("")],
+            "折了哪几组没整份写进 settings"
+        );
+
+        // 「重启」：同一个库读回来（`Gitx::new` 走的就是 `load_collapsed`），两组都该还折着。
+        drop(app.conn.take());
+        let mut again = blank();
+        again.home = true;
+        again.conn = Some(db::open(db_file.to_str().expect("utf-8 路径")).expect("临时库"));
+        again.repos = shelf;
+        again.collapsed_groups = load_collapsed(again.conn.as_ref());
+        let vis = visible_texts(&frame(&mut again));
+        let body = |t: &str| vis.iter().any(|(s, r)| s == t && r.center().y > HEADER_H);
+        assert!(!body("web"), "重启之后「前端」又摊开了");
+        assert!(!body("comic"), "重启之后「未分组」又摊开了");
+        assert!(body("api"), "另一组不该被连带折掉");
+
+        // 摊开一组 = 整份重写：库里只剩未分组那一格。
+        assert!(click_text_exact(&mut again, "前端"), "重启后点组头没有反应");
+        let stored = db::get_setting(again.conn.as_ref().unwrap(), KEY_HOME_COLLAPSED).ok().flatten();
+        let keys: Vec<String> =
+            serde_json::from_str(stored.as_deref().expect("摊开没落库")).expect("落库的不是 JSON 数组");
+        assert_eq!(keys, vec![group_key("")], "摊开一组之后库里那份不是整份重写");
+        let _ = std::fs::remove_file(&db_file);
+    }
+
+    /// 按住一张卡拖到某个组头上松手 = 放进那一组。走真的指针事件：
+    /// 「拖了没反应」和「拖到别处也乱放」都要在这一条里挡住。
+    #[test]
+    fn dragging_a_card_onto_a_group_header_moves_it_there() {
+        let mut app = blank();
+        app.home = true;
+        app.repos = vec![shelf_repo("web", "/r/web", "前端"), shelf_repo("comic", "/r/comic", "")];
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut out = ctx.run_ui(raw_input(Vec::new()), |ui| app.shell(ui));
+        out.textures_delta.clear();
+        let vis = visible_texts(&out);
+        let at = |t: &str| {
+            // 顶栏 tab 也写着同样的名字，所以只取正文里那一块。
+            vis.iter()
+                .filter(|(s, r)| s == t && r.center().y > HEADER_H)
+                .map(|(_, r)| r.center())
+                .next()
+                .unwrap_or_else(|| panic!("首页正文里没有「{t}」"))
+        };
+        let card = at("comic");
+        let head = at("前端");
+        let btn = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(card)],
+            vec![egui::Event::PointerMoved(card), btn(card, true)],
+            // 先横着挪过阈值（egui 靠位移认「这是一次拖拽」），再往组头上走。
+            vec![egui::Event::PointerMoved(card + vec2(0.0, 12.0))],
+            vec![egui::Event::PointerMoved(head)],
+            vec![egui::Event::PointerMoved(head), btn(head, false)],
+            Vec::new(),
+        ] {
+            run_at(&ctx, &mut app, WIN_W, WIN_H, events);
+        }
+        assert_eq!(
+            app.repos.iter().find(|r| r.path == "/r/comic").map(|r| r.group_name.as_str()),
+            Some("前端"),
+            "把卡拖到组头上松手，仓库没有进那一组"
+        );
+        assert!(app.home_drag.is_none(), "拖拽收尾之后 `home_drag` 还挂着");
+    }
+
+    /// 顶栏仓库 tab 右键也能把那一本从列表里移出（同一个出口，不碰磁盘）。
+    /// 移出的不是当前这本时，当前仓库视图不许跟着关。
+    #[test]
+    fn a_header_tab_removes_its_repo_from_the_list_by_right_click() {
+        let mut app = loaded();
+        app.repos = vec![shelf_repo("gitx", "/fixture", ""), shelf_repo("comic", "/r/comic", "")];
+        menu_pick(&mut app, "comic", "从列表移出");
+        assert!(
+            app.repos.iter().all(|r| r.path != "/r/comic"),
+            "tab 右键移出之后仓库还在列表里"
+        );
+        assert_eq!(app.repo.as_deref(), Some("/fixture"), "移出一本不该把当前这本也关掉");
     }
 
     /// 首页那块「代码托管」是**少量 B**：只画当前仓库快照里认得出的平台，
@@ -11349,3 +11841,4 @@ use crate::viewport;
         // 量的那四格都还在这儿。
         assert!(v.title.as_deref().unwrap_or("").starts_with("GitX "), "窗口标题没了：{:?}", v.title);
     }
+

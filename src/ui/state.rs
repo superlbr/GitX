@@ -168,6 +168,15 @@ pub(crate) enum Action {
     /// `git init` 一个新仓库。产物和克隆一样是「磁盘上多了一本仓库」，所以回复共用
     /// `Msg::Cloned`——由 `add_repo` 去登记并打开。
     Init { path: String },
+    /// 从首页那列书签里移出一本仓库。**只删列表里那一行，磁盘上的仓库一个字不动**。
+    /// 和「添加已有仓库」同一条理由走在 `repo` 守卫之前：手上还没仓库时，首页那一格照样
+    /// 要能点得动。因为它不碰工作区、也不丢任何文件，所以不过确认卡（见 `needs_confirm`）。
+    RemoveRepo(String),
+    /// 把一本仓库放进某个分组；`group` 给空串 = 移出分组、回「未分组」。
+    /// 分组没有组表（`db.rs` 那段注释）：`repos.group_name` 这一列就是组的全部。
+    SetRepoGroup { path: String, group: String },
+    /// 整组改名；`to` 给空串 = 解散这一组，成员回「未分组」。
+    RenameGroup { from: String, to: String },
     /// 提交完立刻推送。会先落地提交再推：推送失败时报错，但提交**已经在**，不回滚
     /// （回滚一条已经落地的提交比留着它危险得多）。
     CommitAndPush { msg: String, amend: bool },
@@ -259,6 +268,11 @@ pub(crate) enum Form {
     Confirm { then: Option<Action> },
     /// 「添加仓库」那张卡。第一格按档换意思（路径 / 地址 / 新目录），克隆另有第二格目标目录。
     AddRepo { tab: AddTab, dest: String },
+    /// 把一个仓库放进**新建**的分组：组名在这一格里打。分组没有组表，所以「新建组」
+    /// 和「把这一本放进这个组」是同一条动作（组名一落，组就存在了）。
+    NewGroup { path: String },
+    /// 整组改名。`from` 是右键那一刻的组名。
+    RenameGroup { from: String },
     /// 提交那张卡。摘要走 `Modal.text`，描述、修正、提交后推送由表单自己带。
     /// 分支名和暂存计数是**打开那一刻**从快照钉进来的数字（说明行），不是活的。
     Commit { desc: String, amend: bool, push_after: bool },
@@ -610,6 +624,30 @@ fn flag(value: &str, default: bool) -> bool {
     }
 }
 
+/// 首页折起来的组（键见 `group_key`）存在 core 那张 `settings` 表里——和列宽同一档：
+/// 它不在偏好卡上，但重启之后还得是折着的，否则每次开机都要重新折一遍。
+///
+/// 存 JSON 数组，不拿换行 / 逗号拼：组名是用户起的，里面什么字符都可能有；
+/// 未分组那一桶的键是一个 NUL（见 `group_key`），JSON 会把它转义成 `\u0000`，
+/// 落到库里仍是纯 ASCII。读不回来（旧版本写坏、手工改过库）就按「全摊开」走，
+/// 不让一次坏值把首页永久钉死。
+pub(crate) const KEY_HOME_COLLAPSED: &str = "gitx_home_collapsed";
+
+pub(crate) fn load_collapsed(conn: Option<&Connection>) -> Vec<String> {
+    let Some(c) = conn else { return Vec::new() };
+    db::get_setting(c, KEY_HOME_COLLAPSED)
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_collapsed(conn: Option<&Connection>, keys: &[String]) {
+    let Some(c) = conn else { return };
+    let Ok(json) = serde_json::to_string(keys) else { return };
+    let _ = db::set_setting(c, KEY_HOME_COLLAPSED, &json);
+}
+
 impl Modal {
     pub(crate) fn new_branch() -> Self {
         Self::new_branch_at(None)
@@ -689,6 +727,28 @@ impl Modal {
         }
     }
 
+    /// 「新建分组」：组名在这一格打，按下主按钮就把 `path` 那一本放进去。
+    /// 说明里报**仓库名**而不是路径：路径太长会把这一行挤成一串斜杠。
+    pub(crate) fn new_group(path: String, repo: String) -> Self {
+        Modal {
+            title: tr!("新建分组", "New group"),
+            detail: Some(tr!(format!("把 {repo} 放进新分组"), format!("Put {repo} into a new group"))),
+            text: Some(String::new()),
+            form: Form::NewGroup { path },
+        }
+    }
+
+    /// 整组改名。旧名字放在说明里（同 `rename_branch`：预填旧名会让人接着打，
+    /// 得到 `前端-2` 这种串）。
+    pub(crate) fn rename_group(from: String) -> Self {
+        Modal {
+            title: tr!("重命名分组", "Rename group"),
+            detail: Some(tr!(format!("{from} 改名为"), format!("Rename {from} to"))),
+            text: Some(String::new()),
+            form: Form::RenameGroup { from },
+        }
+    }
+
     /// 提交那张卡。`branch`/`staged` 是打开那一刻从快照读出来的数（只进说明行，不参与判断——
     /// 能不能提交由落地时那条 git 命令说了算）。
     pub(crate) fn commit(branch: String, staged: usize) -> Self {
@@ -749,6 +809,8 @@ impl Modal {
                 AddTab::Clone => tr!("源仓库地址（https://… 或 /路径）", "Source URL (https://… or a path)"),
                 AddTab::New => tr!("新仓库的目录", "Directory for the new repository"),
             },
+            Form::NewGroup { .. } => tr!("分组名", "Group name"),
+            Form::RenameGroup { .. } => tr!("新分组名", "New group name"),
             Form::Commit { .. } => tr!("提交摘要", "Commit summary"),
             Form::Merge { .. } | Form::Confirm { .. } | Form::Settings { .. } => "",
             // 两张卡没有「主输入」那一格：远端和分支都是弹出按钮，「远程分支」那一列的
@@ -801,6 +863,8 @@ impl Modal {
                 // 判据（和无头夹具里的点击）就分不清点的是哪一格。
                 AddTab::New => tr!("创建", "Create"),
             },
+            Form::NewGroup { .. } => tr!("创建", "Create"),
+            Form::RenameGroup { .. } => tr!("重命名", "Rename"),
             Form::Commit { amend, .. } => if *amend { tr!("修正并提交", "Amend and commit") } else { tr!("提交", "Commit") },
             Form::Settings { .. } => tr!("完成", "Done"),
             // 两张卡的主按钮写动词不写「确定」：nib 里那两枚按钮的文案确实是「确定 / 取消」，
@@ -815,6 +879,28 @@ impl Modal {
             Form::Reset { .. } => tr!("重置分支", "Reset branch"),
         }
     }
+}
+
+/// 「未分组」那一档在界面上的说法。分组名在库里是**空串**（`repos.group_name`），
+/// 这一句只活在界面上。`group_title` 和 `is_reserved_group` 必须共用它，否则首页会出现
+/// 两个「未分组」：一个真的空桶、一个被人起成这个名字的组。
+pub(crate) fn group_title(group: &str) -> &str {
+    if group.is_empty() {
+        tr!("未分组", "Ungrouped")
+    } else {
+        group
+    }
+}
+
+/// 组名不能叫「未分组」：那一档代表空串，真建一个同名组会和它并排成两行，谁也分不清。
+pub(crate) fn is_reserved_group(name: &str) -> bool {
+    name.trim() == tr!("未分组", "Ungrouped")
+}
+
+/// 首页折叠状态用的键。未分组那一桶没有名字（空串），给它一个起不出来的键，
+/// 免得和「某个组真的叫空串」混为一谈（组名本来就不允许空）。NUL 打不进那格输入框。
+pub(crate) fn group_key(group: &str) -> String {
+    if group.is_empty() { "\u{0}".to_owned() } else { group.to_owned() }
 }
 
 /// 描述列前面那枚药丸画的是什么东西。分支（本地与远程跟踪）在参考图里是**同一种**浅蓝药丸，
@@ -1098,6 +1184,10 @@ pub struct Gitx {
     /// 当前**可见**的差异行下标：折叠某个文件后，它名下的行从这里筛掉。
     /// 只在补丁落地与点折叠时重建——每帧重算就是拿 2.8 万行去换一次点击的手感。
     pub(crate) diff_rows: Vec<usize>,
+    /// 词级改动的缓存：`diff` 的下标 → 那一行真正改掉的那几段字节。
+    /// 只算**画过的**行，算过就不再算：判词对齐要切词 + 排一张 LCS 表，
+    /// 放在帧里就是每滚一屏把同一批行重算一遍。补丁一换整份作废（`set_patch`）。
+    pub(crate) diff_marks: std::cell::RefCell<std::collections::HashMap<usize, std::sync::Arc<[(usize, usize)]>>>,
     /// 被折叠的文件序号（`DiffLine::file`，从 1 数）。文件头本身不折叠，点了会重新展开。
     pub(crate) collapsed: std::collections::HashSet<usize>,
     /// 差异区右上角那格搜索框里的字。空串 = 不过滤；有字时只留命中的内容行、
@@ -1222,6 +1312,13 @@ pub struct Gitx {
     pub(crate) remote_open: Vec<String>,
     /// 已经点过「还有 N 个」、整组摊开的远端名。默认空 = 每个远端只露前 3 条分支。
     pub(crate) remote_all: Vec<String>,
+    /// 首页分组里**折起来**的那几组（键见 `group_key`）。存在 core 那张 `settings` 表里
+    /// （`load_collapsed` / `save_collapsed`，键 `gitx_home_collapsed`）：折一下立刻落库，
+    /// 下次开窗还是这一副样子——每次重开都要重折一遍正是用户提的那件事。
+    pub(crate) collapsed_groups: Vec<String>,
+    /// 首页上一张正被拖着走的仓库卡；`None` = 谁也没在拖。落点在 `home_page` 收帧时判：
+    /// 拖到某个组头上松手 = 把那一本放进那一组。
+    pub(crate) home_drag: Option<String>,
     /// 左栏当前画的是仓库大纲还是**看板**（provider 的 PR 列表）。看板整栏替掉大纲
     /// （DESIGN §2.2），切过去那一刻起一次取数。
     pub(crate) board_open: bool,

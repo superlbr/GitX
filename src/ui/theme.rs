@@ -52,6 +52,11 @@ pub(crate) const HOME_TOP: f32 = 32.0;
 pub(crate) const HOME_CARD_H: f32 = 54.0;
 pub(crate) const HOME_CARD_GAP: f32 = 8.0;
 pub(crate) const HOME_CARD_RAD: u8 = 8;
+/// 首页仓库分组那一行标题的高：11px 灰字 + 右对齐计数，和侧栏 `SIDE_GROUP_H` 同一档。
+pub(crate) const HOME_GROUP_H: f32 = 26.0;
+/// 仓库卡右端留给那枚「移出列表」× 的一格（卡内已经有 12 的内边距，这是再让出来的一段）。
+/// 不留这一格的话，长仓库名会画到 × 底下。
+pub(crate) const HOME_CARD_ACT: f32 = 22.0;
 /// 顶栏动作按钮：命中 28×28、圆角 6、图标 14（§4.1「图标按钮 28×28，圆角 6，hover
 /// `BG_HOVER`，图标 14px」；预览稿 `.ib`）。旧的 50pt 宽「图标在上、中文在下」那种竖按钮
 /// 是照 SourceTree 量的，spec 收掉了：**中文只活在 tooltip 和溢出菜单里**，不带进顶栏。
@@ -351,6 +356,13 @@ pub(crate) const ADD_BG: Color32 = Color32::from_rgb(0xE6, 0xF4, 0xEA);
 pub(crate) const ADD_FG: Color32 = Color32::from_rgb(0x1A, 0x7F, 0x37);
 pub(crate) const DEL_BG: Color32 = Color32::from_rgb(0xFC, 0xEB, 0xEA);
 pub(crate) const DEL_FG: Color32 = Color32::from_rgb(0xCF, 0x22, 0x2E);
+
+/// 配对行里「真正改掉的那几个字」的底，比整行底色再深一档：
+/// 整行浅底说「这一行动了」，深底说「动的是这几个字」。
+/// 两个值都是把 `ADD_BG`/`DEL_BG` 往 `ADD_FG`/`DEL_FG` 推一档调出来的，
+/// 文字仍是 `ADD_FG`/`DEL_FG`，对比度不掉。
+pub(crate) const ADD_MARK: Color32 = Color32::from_rgb(0xB7, 0xE4, 0xC4);
+pub(crate) const DEL_MARK: Color32 = Color32::from_rgb(0xF7, 0xC6, 0xC2);
 /// 警告横幅那一对（§3.1）。旧的 `WARN = #b03a2e` / `WARN_BG = #fdf0ee` 是复刻时代从
 /// 截图里取的偏红值；§6 迁移对照明写「`WARN` / `WARN_BG` → `WARN_FG` / `WARN_BG`；
 /// **冲突另设 `CONF_*`**」，这一批照办：警告回黄、冲突单列一色。
