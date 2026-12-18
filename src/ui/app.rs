@@ -257,6 +257,7 @@ impl Gitx {
             push_state: None,
             fetch_state: None,
             fetch_due: None,
+            was_focused: true,
             last_fetch: std::collections::HashMap::new(),
             note: None,
             note_at: None,
@@ -559,6 +560,33 @@ impl Gitx {
             }
         }
         self.fetch_due = Some((path.to_owned(), now + FETCH_DEBOUNCE));
+    }
+
+    /// 窗口从后台切回前台那一帧：排一次抓取。
+    ///
+    /// 只看「失焦 → 聚焦」那一下的跳变，所以不会每帧重拉。走向 `schedule_fetch` 而不是手点那条 `Action::Fetch`：alt-tab 来回切
+    /// 比点 tab 更频繁，`FETCH_GAP` 那条闸门在这里同样得管住，否则切出去接个电话回来
+    /// 就是一次没人看的往返。回执也走同一格（`正在抓取… / 已抓取 / 没抓到远端`）。
+    ///
+    /// 仓库还没加载好（`busy`）或根本没打开仓库时跳过，免得启动/加载中误触发。
+    fn focus_fetch(&mut self, ctx: &egui::Context) {
+        // 看**状态位**的跳变（`i.focused`，由 `RawInput::focused` 来），不看 `Event::WindowFocused`：
+        // 实测 egui 0.37 把那条事件从 `i.events` 里滤掉了（喂进去一帧，`i.events.len()` 仍是 0），
+        // 照事件判的那一版在真窗口里也永远不触发。
+        //
+        // 先记下这一帧的焦点位，再决定抓不抓：`busy` / 没开仓库那两格里提前 return 会把跳变吃掉，
+        // 下一帧再看就是一次迟到的「刚回前台」。
+        let focused = ctx.input(|i| i.focused);
+        let regained = focused && !self.was_focused;
+        self.was_focused = focused;
+        if !regained {
+            return;
+        }
+        let Some(repo) = self.repo.clone() else { return };
+        if self.busy {
+            return;
+        }
+        self.schedule_fetch(&repo);
     }
 
     /// 排队到点就在这一帧发出去（返回下一次到点的期限给 `request_repaint_after`）。
@@ -4839,6 +4867,7 @@ impl Gitx {
         reset_rows_painted();
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
+        self.focus_fetch(&ctx);
         self.toolbar(ui);
         // 底部面板从窗底往上叠：先声明的贴着窗底。状态栏要贴底，所以排在暂存带前面。
         self.status_bar(ui);
@@ -4863,22 +4892,8 @@ impl Gitx {
 
 impl eframe::App for Gitx {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // 每次把窗口从后台切回前台就拉一次远程，不必手动按刷新。只看本帧那条
-        // `WindowFocused(true)` 事件，所以只在「失焦 → 聚焦」那一帧触发，不会每帧重拉；
-        // 仓库还没加载好（`busy`）或根本没打开仓库时跳过，免得启动/加载中误触发。
-        if self.repo.is_some() && !self.busy {
-            let regained = ui.ctx().input(|i| {
-                i.events
-                    .iter()
-                    .any(|e| matches!(e, egui::Event::WindowFocused(true)))
-            });
-            if regained {
-                self.land(Intent {
-                    act: Some(Action::Fetch),
-                    ..Default::default()
-                });
-            }
-        }
+        // 窗口回前台那一下的抓取搬去了 `shell`（见 `focus_fetch`）：写在 `ui` 里只有真窗口
+        // 走得到，无头判据调的是 `shell`，这一路就永远量不到。
         // 原生面板画在 `shell` **之前**：`rfd` 的面板是嵌套事件循环，塞进一帧的中间等于让
         // 同一个窗口同时在两个循环里跑。`take()` 一次消费一个，所以一次点击最多弹一个面板。
         // 无头判据调的是 `shell()`，永远走不到这一行——这是「测试不会弹真面板」那条边界。

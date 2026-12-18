@@ -3540,6 +3540,24 @@ GBK 路径名那档留着是为了「整本仓库读得动」。三个调用点 
 | `switching_tabs_quickly_fetches_only_the_last_one` | 排队改成「开一本抓一本」（改回 `open_from` 里直接 `spawn_fetch` 就红：被顶掉的那一本也抓了） |
 | `a_failed_fetch_says_so_instead_of_pretending` | 失败也收成 `Done`（状态栏写「已抓取」）；失败改成弹 toast |
 
+**窗口回到前台也抓一次，但仍旧走那两道闸门。** 用户的原话只说到 tab，但「离开一会儿再回来」
+是同一个意图；实现上不能另开一条路——回前台命中后走的是 `schedule_fetch`（排队一格 + 5 分钟
+安静期），而不是直接 `spawn_fetch`。识别「回来」这件事本身踩了一个坑：原来读 `i.events` 里的
+`Event::WindowFocused(true)`，实测 egui 0.37 会把它从 `i.events` 里滤掉（灌一帧进去打印
+`events.len()` 恒为 0）——那段代码在真窗口里从来没跑过。现在读 `ctx.input(|i| i.focused)` 的
+`false → true` 跳变，判断搬进 `shell`（无头判据调的正是它）。
+
+**`busy` 不是「这一次动作完了」的令牌。** 收尾时两条既有判据变红，根因都不是这一批引入的
+（`git stash` 到引入抓取之前的 `4f2acec` 上同样红）：`busy` 会被**任意**回复清掉，判据里
+`pump(|a| !a.busy)` 于是在动作还在路上时就返回了。改法是把等待换成**动作自己的事实**：
+拉取那条等 `HEAD` 挪位（`rev-parse HEAD` 变了），「隐藏远程分支」那条等 `log_seq` 不变
+（每发一次快照请求才加一），都不再看 `busy`。同理，`pull` 先 fetch 再合并，所以也不能等
+「远端那条进了列表」或 `ahead/behind` 齐平——fetch 完那一眼就已经满足了。
+
+| 判据 | 变异（应红） |
+| --- | --- |
+| `coming_back_to_the_window_fetches_but_not_more_often_than_the_gap` | 回前台直连 `spawn_fetch`（刚抓过、切回来又抓了一次）；一直不抓（拨过 5 分钟列表也不变） |
+
 ### 仍然没看到过的
 
 - **离线 / 慢网时打开仓库的观感没人看过。** 失败是静默的，列表停在本地那份；

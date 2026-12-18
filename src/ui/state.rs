@@ -1231,6 +1231,9 @@ pub struct Gitx {
     /// （见 `data::FETCH_DEBOUNCE`）。用真钟不用 egui 时钟：后者跟着 `RawInput::time` 走，
     /// 无头判据里每帧都是新 `Context`，时钟不动，排的队永远到不了点。
     pub(crate) fetch_due: Option<(String, std::time::Instant)>,
+    /// 上一帧窗口有没有焦点。`失焦 → 聚焦` 那一下排一次抓取（见 `focus_fetch`）。
+    /// 启动置 `true`：起来就是聚焦的，不该被当成「刚切回来」。
+    pub(crate) was_focused: bool,
     /// 上一次自动/手工抓取各仓库的时刻，用来压掉 `data::FETCH_GAP` 之内的重复抓取。
     /// 只活在这次进程里：重启后第一次打开仓库照抓一次——用户开这个程序就是想看最新的。
     pub(crate) last_fetch: std::collections::HashMap<String, std::time::Instant>,

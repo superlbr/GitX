@@ -30,6 +30,7 @@ use crate::viewport;
             push_state: None,
             fetch_state: None,
             fetch_due: None,
+            was_focused: true,
             last_fetch: std::collections::HashMap::new(),
             conn: None,
             repos: Vec::new(),
@@ -3888,6 +3889,19 @@ use crate::viewport;
         out
     }
 
+    /// 同 `frame`，但指定这一帧窗口有没有焦点。`失焦 → 聚焦` 那一下的抓取靠它造：
+    /// 壳里判的是 `i.focused` 的跳变（`Event::WindowFocused` 被 egui 0.37 从 `i.events` 滤掉了，
+    /// 喂事件那条路量不到）。
+    fn frame_focus(app: &mut Gitx, focused: bool) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut input = raw_input(Vec::new());
+        input.focused = focused;
+        let mut out = ctx.run_ui(input, |ui| app.shell(ui));
+        out.textures_delta.clear();
+        out
+    }
+
     /// 同 `frame`，但把 egui 时钟拨到 `secs`——toast 的 8 秒超时判据靠它造「时间已经过去」。
     /// 每帧都是新 `Context`，时钟只来自 `RawInput::time`，state 里的 `note_at` 跨帧留存。
     fn frame_at_time(app: &mut Gitx, secs: f64) -> egui::FullOutput {
@@ -4426,9 +4440,14 @@ use crate::viewport;
         git_in(&other, &["commit", "-q", "-m", "远端第二条"]);
         git_in(&other, &["push", "-q", "origin", "main"]);
         let at = locate(&ctx, &mut app, "tabrepo").expect("再点那一下找不到 tab 了");
+        // 先清掉上一轮的回执：无头帧的 egui 时钟不动，`Done(t)` 不会自己过期。
+        app.fetch_state = None;
         click_at(&ctx, &mut app, at);
+        // 点 tab 会先把 `snap` 清掉再发本地快照：等它落地，不然下面读到的是 None。
+        pump(&mut app, |a| a.snap.is_some());
         // 排队那 350ms 也走过一遍：到点了也不该有请求发出去。
         idle(&mut app, FETCH_DEBOUNCE + std::time::Duration::from_millis(250));
+        assert!(app.fetch_state.is_none(), "5 分钟之内又发了一次抓取");
         assert!(
             app.snap.as_ref().unwrap().commits.iter().all(|c| c.subject != "远端第二条"),
             "5 分钟之内又抓了一遍远端"
@@ -4447,6 +4466,58 @@ use crate::viewport;
             a.snap.as_ref().map(|s| s.commits.iter().any(|c| c.subject == "远端第二条")).unwrap_or(false)
         });
         assert_eq!(app.snap.as_ref().unwrap().status.behind, 2, "过了 5 分钟点 tab 还是没抓");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// 切出去再切回来：回前台那一下也抓一次，但同样受 5 分钟闸门管住
+    /// （`FETCH_GAP`）——alt-tab 比点 tab 频繁得多，每次都抓就是拿往返换一份不会变的列表。
+    ///
+    /// 这条同时钉住「这一路写在 `shell` 里」：写在 `eframe::App::ui` 里的话，无头判据
+    /// 调的是 `shell()`，那一段根本走不到，这条判据直接等不到那一下。
+    #[test]
+    fn coming_back_to_the_window_fetches_but_not_more_often_than_the_gap() {
+        let (local, root) = remote_ahead_repo("focus");
+        let path = local.to_str().expect("utf-8 路径").to_owned();
+        let mut app = blank();
+        app.open_fresh(&path);
+        // 等抓到之后那一份列表（`behind == 1` 才是抓后的快照；第一份是本地的）。
+        // 只看回执不够：`Fetched` 可能先于**抓后**那份 `Loaded` 到，甚至先于第一份。
+        pump(&mut app, |a| a.snap.as_ref().map(|s| s.status.behind == 1).unwrap_or(false));
+        assert_eq!(app.snap.as_ref().unwrap().status.behind, 1, "开仓库那一下没抓到");
+
+        let other = root.join("other");
+        std::fs::write(other.join("d.txt"), "回前台\n").unwrap();
+        git_in(&other, &["add", "-A"]);
+        git_in(&other, &["commit", "-q", "-m", "远端第二条"]);
+        git_in(&other, &["push", "-q", "origin", "main"]);
+
+        // 刚抓过就切回来：排队进了 `schedule_fetch`，但 5 分钟那条挡着，到点也不发。
+        // 先把上一轮的回执（`已抓取`）清掉：无头帧的 egui 时钟不动，`Done(t)` 不会自己过期，
+        // 留着它就分不清「这一轮没抓」和「上一轮抓完了」。
+        app.fetch_state = None;
+        frame_focus(&mut app, false);
+        frame_focus(&mut app, true);
+        idle(&mut app, FETCH_DEBOUNCE + std::time::Duration::from_millis(250));
+        // 「一个请求都没发」比「列表没变」更准：`Fetching` 在 `fetch_quiet` 之前就发出来了，
+        // 只要这一格没亮，就没有网络往返——而列表没变还可能是抓了但没成。
+        assert!(app.fetch_state.is_none(), "刚抓过，切回来又发了一次抓取");
+        assert!(
+            app.snap.as_ref().unwrap().commits.iter().all(|c| c.subject != "远端第二条"),
+            "刚抓过，切回来又抓了一遍"
+        );
+
+        // 拨过 5 分钟：同一下切回来就该真的抓了。
+        app.last_fetch.insert(
+            path.clone(),
+            std::time::Instant::now() - FETCH_GAP - std::time::Duration::from_secs(1),
+        );
+        frame_focus(&mut app, false);
+        frame_focus(&mut app, true);
+        pump(&mut app, |a| {
+            a.snap.as_ref().map(|s| s.commits.iter().any(|c| c.subject == "远端第二条")).unwrap_or(false)
+        });
+        assert_eq!(app.snap.as_ref().unwrap().status.behind, 2, "回前台没把第二条抓回来");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&local);
     }
@@ -5300,9 +5371,13 @@ use crate::viewport;
         assert!(row_texts(&mut app).contains(&remote_pill), "远程药丸没画在行上");
         let before = app.snap.as_ref().unwrap().commits.len();
 
+        // 「有没有重取一遍」看 `log_seq`（每发一次快照请求才加一），不看 `busy`：`busy` 那时
+        // 可能正被别的在途请求占着，它落没落回来跟这一枚没关系。
+        let refetch = app.log_seq;
         popup_pick(&mut app, show_remote(), hide_remote());
         assert!(!app.show_remote, "点「隐藏远程分支」没关掉");
-        assert!(app.snap.is_some() && !app.busy, "这一枚只决定画不画，不该把列表重取一遍");
+        assert!(app.snap.is_some(), "这一枚不该把列表清空");
+        assert_eq!(app.log_seq, refetch, "这一枚只决定画不画，不该把列表重取一遍");
         let l = row_texts(&mut app);
         assert!(!l.contains(&remote_pill), "关掉之后远程药丸还画在行上");
         assert!(l.iter().any(|t| t.starts_with(&branch_pill)), "本地分支药丸跟着没了：过滤写宽了");
@@ -9164,7 +9239,13 @@ use crate::viewport;
                 };
                 assert!(now, "点了那枚勾，表单里没变");
             }
+            let head_before = git_in(&dir, &["rev-parse", "HEAD"]);
             assert!(click_card_button(&mut app, "拉取"), "卡脚上没有「拉取」那枚");
+            // 等**动作本身**落地，别等 `busy`：它不是「这一次动作完了」的令牌，差异请求的回复
+            // 也会把它清掉（实测拉取还在路上，`!busy` 已经成立）。也别等列表或 `ahead/behind`：
+            // `pull` 先 fetch 再合并，fetch 完那一眼远端那条已经在列表里、两边也可能已经齐平。
+            // 只有 HEAD 挪了位，才说明合并/变基这一步真的落地了。
+            pump(&mut app, |_a| git_in(&dir, &["rev-parse", "HEAD"]) != head_before);
             pump(&mut app, |a| !a.busy);
             assert!(
                 app.note.is_none(),
