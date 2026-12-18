@@ -1122,6 +1122,16 @@ pub(crate) enum PushPhase {
     Failed(f64),
 }
 
+/// 打开仓库那一族入口在后台抓远端的状态（见 `spawn_snapshot_fetching`）。
+///
+/// 和 `PushPhase` 分开而不是复用：抓取是**自己发的**，失败也不弹 toast（离线不该报错），
+/// 状态栏只负责让「打开仓库时真的抓了一下」这件事看得见——没有它，静默抓取和没抓
+/// 在屏幕上长得一模一样。
+pub(crate) enum FetchPhase {
+    Fetching,
+    Done(f64),
+}
+
 pub(crate) enum Msg {
     Loaded { repo: String, snap: Box<Snapshot> },    /// 日志的下一页。带 `seq`：切仓库/换排序之后旧页作废，不能往新列表尾巴上接。
     More { repo: String, seq: u64, commits: Vec<Commit> },
@@ -1147,6 +1157,11 @@ pub(crate) enum Msg {
     /// 推送这一路**单独**回的字：成功 `Ok(())`、失败 `Err(原因)`。状态栏靠它报
     /// 「正在推送 / 推送完成 / 推送失败」，而不是只弹一条 toast。
     PushDone(std::result::Result<(), String>),
+    /// 后台那次抓取开始了（`repo` 对不上就不显示：人已经切走了）。
+    Fetching { repo: String },
+    /// 后台那次抓取结束了（成功失败都到这儿）。失败**不弹 toast**：离线打开仓库是常态，
+    /// 状态栏报一句「没抓到」就够了，真正的报错留给用户手点「抓取」那一条路。
+    Fetched { repo: String },
     /// 克隆回来的只有「成了在哪」或者「为什么没成」，没有快照——成了之后由 `add_repo`
     /// 自己去开那个仓库（它会再发一次 `Msg::Loaded`）。
     Cloned(std::result::Result<String, String>),
@@ -1203,6 +1218,9 @@ pub struct Gitx {
     /// 状态栏左下角的推送状态（见 `PushPhase`）。平时 `None`，发推送期间 `Pushing`，
     /// 落地后 `Done`/`Failed` 并带时间戳，几秒后由 `status_bar` 清回 `None`。
     pub(crate) push_state: Option<PushPhase>,
+    /// 后台抓取（打开仓库 / 点 tab 那一下）的状态，见 `FetchPhase`。
+    /// 和 `push_state` 分开：抓取失败不弹 toast，也不会盖住「正在推送」那一格。
+    pub(crate) fetch_state: Option<FetchPhase>,
     pub(crate) note: Option<String>,
     /// `note` 第一次出现的时刻（egui 时间，秒）。toast 靠它结算 8 秒超时；
     /// `None` 表示这一帧还没画过。无头判据直接往 `RawInput::time` 塞值来造「过了 8 秒」。

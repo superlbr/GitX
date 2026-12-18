@@ -255,6 +255,7 @@ impl Gitx {
             seq: 0,
             busy: false,
             push_state: None,
+            fetch_state: None,
             note: None,
             note_at: None,
             log_filter: String::new(),
@@ -2074,6 +2075,21 @@ impl Gitx {
                         }
                     }
                     self.busy = false;
+                }
+                Msg::Fetching { repo } => {
+                    // 切走了就不点亮：这一格写的是「你正看着的这本仓库在抓」。
+                    if self.repo.as_deref() == Some(repo.as_str()) {
+                        self.fetch_state = Some(FetchPhase::Fetching);
+                    }
+                }
+                Msg::Fetched { repo } => {
+                    if self.repo.as_deref() != Some(repo.as_str()) {
+                        continue;
+                    }
+                    // 只在「这格还写着正在抓」时收口：中途已经清掉的那一格不该被迟到的一句点亮。
+                    if matches!(self.fetch_state, Some(FetchPhase::Fetching)) {
+                        self.fetch_state = Some(FetchPhase::Done(ctx.input(|i| i.time)));
+                    }
                 }
                 Msg::Note(s) => {
                     if !s.is_empty() {
@@ -4635,6 +4651,20 @@ impl Gitx {
                         }
                     }
                 };
+                // 后台抓取那一格（见 `FetchPhase`）：正在抓 → 「正在抓取…」，抓到之后留 2 秒。
+                // 比推送短：它每隔一次开仓库就来一遍，留久了像常驻。
+                let fetch_text: Option<String> = match &mut self.fetch_state {
+                    None => None,
+                    Some(FetchPhase::Fetching) => Some(tr!("正在抓取…", "Fetching…").to_owned()),
+                    Some(FetchPhase::Done(t)) => {
+                        if push_now - *t > 2.0 {
+                            self.fetch_state = None;
+                            None
+                        } else {
+                            Some(tr!("已抓取", "Fetched").to_owned())
+                        }
+                    }
+                };
                 if let Some(text) = push_text {
                     left.push(text);
                 } else if let Some(snap) = &self.snap {
@@ -4668,6 +4698,12 @@ impl Gitx {
                             format!("· {} in progress", op_noun(&st.repo_state))
                         ));
                     }
+                }
+                // 抓取那格**单独成段**，不挤掉分支名：它是打开仓库顺手发的，每次开仓库都来一遍，
+                // 把 `main ↑1 ↓2` 顶掉会让状态栏看着在抽风。推送不同——那是用户自己按的，
+                // 值得占住整格。
+                if let Some(text) = fetch_text {
+                    left.push(text);
                 }
                 // 一段一段画而不是拼成一条：段与段之间要能被判据单独认出来
                 // （「↑2 跟没跟在分支名后面」按文字起点比，拼成一串就无从比）。

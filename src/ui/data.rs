@@ -164,7 +164,15 @@ pub(crate) fn spawn_snapshot_fetching(tx: &Sender<Msg>, repo: &str, topo: bool, 
         }
         // 没有远端就没有可抓的；有远端才值得付一次网络往返。
         let has_remote = git::remotes(&repo).map(|r| !r.is_empty()).unwrap_or(false);
-        if !has_remote || !git::fetch_quiet(&repo) {
+        if !has_remote {
+            return;
+        }
+        // 开始/结束都报一声：状态栏那格是「打开仓库真的抓了一下」唯一看得见的地方
+        // （静默抓取和没抓，在两帧之间长得一模一样）。
+        let _ = tx.send(Msg::Fetching { repo: repo.clone() });
+        let ok = git::fetch_quiet(&repo);
+        let _ = tx.send(Msg::Fetched { repo: repo.clone() });
+        if !ok {
             return;
         }
         // 抓回来的只在**还能用**的时候换掉列表：中途切了仓库/范围，这份回复由

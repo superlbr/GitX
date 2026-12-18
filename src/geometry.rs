@@ -28,6 +28,7 @@ use crate::viewport;
         let has_data = snap.is_some();
         Gitx {
             push_state: None,
+            fetch_state: None,
             conn: None,
             repos: Vec::new(),
             repo: snap.as_ref().map(|_| "/fixture".to_owned()),
@@ -4301,22 +4302,19 @@ use crate::viewport;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 端到端：远端已经推了、本地没拉。打开仓库那一下后台**自己抓一次**，
-    /// 列表里就该有远端那条，而且挂着 `origin/main` 药丸——不需要用户先按「抓取」。
+    /// 造一份「远端已经推了、本地没拉」的仓库：bare origin + 本地一本（推上去、记了上游）
+    /// + 另一本克隆往 origin 再推一条。返回（本地路径，装 origin/克隆的临时根）。
     ///
-    /// 用户报的两个缺口是同一处：「远程分支跟本地冲突」「远程提交了本地没拉」，
-    /// 那几条只从 `refs/remotes/...` 可达。抓取是取数的前提（没抓本地连对象都没有），
-    /// 试走 `HEAD ∪ 上游` 是画得出来的前提（见核心层 `the_current_scope_walks_the_upstream_too`）。
-    #[test]
-    fn opening_a_repo_fetches_so_remote_only_commits_appear() {
-        let root = std::env::temp_dir().join(format!("gitx-remote-ahead-{}", std::process::id()));
+    /// `tag` 必须**每条判据一个**（同 `scratch_repo`）：两条并行跑在同一个目录上会互相删。
+    fn remote_ahead_repo(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("gitx-remote-ahead-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("造临时目录");
         let origin = root.join("origin.git");
         git_in(&root, &["init", "--bare", "-q", "origin.git"]);
 
         // 本地这一本：真仓库 + 一条上游。`push -u` 是「上游」那两个字的来源。
-        let local = scratch_repo("ahead");
+        let local = scratch_repo(&format!("{tag}-ahead"));
         git_in(&local, &["remote", "add", "origin", origin.to_str().unwrap()]);
         git_in(&local, &["push", "-q", "-u", "origin", "main"]);
 
@@ -4334,7 +4332,18 @@ use crate::viewport;
             git_in(&origin, &["rev-parse", "main"]),
             "前置失效：本地那个远程跟踪指针已经是新的了"
         );
+        (local, root)
+    }
 
+    /// 端到端：远端已经推了、本地没拉。打开仓库那一下后台**自己抓一次**，
+    /// 列表里就该有远端那条，而且挂着 `origin/main` 药丸——不需要用户先按「抓取」。
+    ///
+    /// 用户报的两个缺口是同一处：「远程分支跟本地冲突」「远程提交了本地没拉」，
+    /// 那几条只从 `refs/remotes/...` 可达。抓取是取数的前提（没抓本地连对象都没有），
+    /// 试走 `HEAD ∪ 上游` 是画得出来的前提（见核心层 `the_current_scope_walks_the_upstream_too`）。
+    #[test]
+    fn opening_a_repo_fetches_so_remote_only_commits_appear() {
+        let (local, root) = remote_ahead_repo("open");
         let path = local.to_str().expect("utf-8 路径").to_owned();
         let mut app = blank();
         app.open_fresh(&path);
@@ -4358,6 +4367,57 @@ use crate::viewport;
             1,
             "快照里的「落后」没跟着抓取更新"
         );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// 点顶栏那枚仓库 tab 也要抓一次：用户从别的仓库切回来，第一眼就该是远端最新的样子。
+    /// 这条钉的是**入口**而不是 `open_fresh` 自己——「打开」那一族（首页卡片 / tab / 添加 / 克隆 /
+    /// 启动恢复）走的是同一个函数，可 tab 那条路要穿过顶栏的点击分发，写丢一次就只剩首页能用。
+    #[test]
+    fn clicking_a_repo_tab_fetches_the_remote() {
+        let (local, root) = remote_ahead_repo("tab");
+        let path = local.to_str().expect("utf-8 路径").to_owned();
+        let mut app = blank();
+        app.repos.push(Repo {
+            id: None,
+            path: path.clone(),
+            name: "tabrepo".to_owned(),
+            added_at: None,
+            last_fetched_at: None,
+            group_name: String::new(),
+        });
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let at = locate(&ctx, &mut app, "tabrepo").expect("顶栏没有「tabrepo」这枚 tab");
+        click_at(&ctx, &mut app, at);
+        assert_eq!(app.repo.as_deref(), Some(path.as_str()), "点了 tab 没换仓库");
+        pump(&mut app, |a| {
+            a.snap.as_ref().map(|s| s.commits.iter().any(|c| c.subject == "远端那条")).unwrap_or(false)
+        });
+        assert_eq!(app.snap.as_ref().unwrap().status.behind, 1, "点 tab 开仓库没抓远端");
+        // 状态栏那格是「真的抓了一下」唯一看得见的地方：抓完留一句「已抓取」。
+        pump(&mut app, |a| matches!(a.fetch_state, Some(FetchPhase::Done(_))));
+        let out = frame(&mut app);
+        assert!(
+            visible_texts(&out).iter().any(|(s, _)| s == "已抓取"),
+            "抓完了状态栏没报「已抓取」：{:?}",
+            visible_texts(&out)
+        );
+
+        // 再点一次**同一枚** tab：人已经在看这一本了，去远端又推了一条——这一下也得抓。
+        // 「打开」不是只有「从没开过」那一次，切回来/再点一下都是同一条入口。
+        let other = root.join("other");
+        std::fs::write(other.join("c.txt"), "又一条\n").unwrap();
+        git_in(&other, &["add", "-A"]);
+        git_in(&other, &["commit", "-q", "-m", "远端第二条"]);
+        git_in(&other, &["push", "-q", "origin", "main"]);
+        let at = locate(&ctx, &mut app, "tabrepo").expect("再点那一下找不到 tab 了");
+        click_at(&ctx, &mut app, at);
+        pump(&mut app, |a| {
+            a.snap.as_ref().map(|s| s.commits.iter().any(|c| c.subject == "远端第二条")).unwrap_or(false)
+        });
+        assert_eq!(app.snap.as_ref().unwrap().status.behind, 2, "再点 tab 没把第二条抓回来");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&local);
     }
