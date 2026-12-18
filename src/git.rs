@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use crate::error::{GitxError, Result};
 use crate::models::*;
@@ -66,6 +67,71 @@ fn run_git_env(repo: &str, args: &[&str], envs: &[(&str, &str)]) -> Result<Strin
         )));
     }
     Ok(decode_owned(output.stdout))
+}
+
+/// 后台抓取最多等这么久。
+///
+/// `git fetch` 卡在半死的主机上可以永远不返回，而这一次没有用户站在终端前：悬着的那条
+/// 线程会让状态栏的 `正在抓取…` 一直亮着，抓后那份快照也永远不来——界面上看起来就是
+/// 「打开仓库之后列表一直不更新」。30 秒是拍的：正常网络下 `fetch --all` 的慢的一档在
+/// 十秒量级，真要更久也基本是连不上而不是在传。
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 同 [`run_git_env`]，但带一条硬时限：到点杀掉子进程，按失败返回。
+///
+/// 不能拿 `output()` 那一版加闹钟——它要等进程退出才回来，闹钟根本没机会响。所以自己起
+/// 进程，把两条流交给两个读线程（管道写满会互锁，不能等退出再读），主线程每 10ms 问一次
+/// `try_wait`。杀的是 git 自己；它下面的 ssh / remote-helper 会随管道断开自己退。
+fn run_git_timed(repo: &str, args: &[&str], envs: &[(&str, &str)], limit: Duration) -> Result<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(CONFIG_ARGS)
+        .args(args)
+        .envs(envs.iter().map(|(k, v)| (*k, *v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut out_pipe = child.stdout.take().expect("stdout 是管道");
+    let mut err_pipe = child.stderr.take().expect("stderr 是管道");
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break Some(st),
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    let Some(st) = status else {
+        return Err(GitxError::Git(tr!(
+            format!("抓取超时：{} 秒没回来（网络那头没应答）", limit.as_secs()),
+            format!("fetch timed out after {}s", limit.as_secs())
+        )));
+    };
+    if !st.success() {
+        return Err(GitxError::Git(git_failure(&stderr, &stdout, st.code())));
+    }
+    Ok(decode_owned(stdout))
 }
 
 /// git prints paths and messages in the repository's own bytes, which for a
@@ -2481,10 +2547,16 @@ pub fn fetch(repo: &str, remote: Option<&str>, node: Option<&str>) -> Result<()>
 /// 站在终端前，缺凭据时不能把线程挂在 `Username:` 或钥匙串弹窗上；凭据管理器
 /// 照常先参与（它们不看这两个变量），平时该通的还是通。
 pub fn fetch_quiet(repo: &str) -> bool {
-    run_git_env(
+    fetch_quiet_within(repo, FETCH_TIMEOUT)
+}
+
+/// 同 [`fetch_quiet`]，时限由调用方给（判据用几百毫秒那一档）。
+pub fn fetch_quiet_within(repo: &str, limit: Duration) -> bool {
+    run_git_timed(
         repo,
         &["fetch", "--all"],
         &[("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", "/usr/bin/true")],
+        limit,
     )
     .is_ok()
 }
@@ -2871,6 +2943,39 @@ mod tests {
             .unwrap();
         assert!(!out.status.success(), "the merge was supposed to conflict");
         (dir, p)
+    }
+
+    /// 后台那次抓取要有硬时限：`git fetch` 卡住的时候不能把线程和状态栏一起挂死
+    /// （`正在抓取…` 会一直亮着，抓后那份快照永远不来）。
+    ///
+    /// 「让 git 卡住」用 `ext::` 传输：它只是执行一条命令、一个字节都不回应，正是要等的那种
+    /// 对端。负半截之前先跑一次**通的**抓取——不然「永远返回 false」也能骗过这条判据。
+    #[test]
+    fn a_hung_fetch_is_cut_off_at_the_deadline() {
+        let (dir, p) = init_repo();
+        let bare = tempfile::tempdir().unwrap();
+        let b = bare.path().to_str().unwrap().to_string();
+        git(&b, &["init", "-q", "--bare"]);
+        git(&p, &["remote", "add", "origin", &b]);
+        git(&p, &["push", "-q", "-u", "origin", "HEAD"]);
+        assert!(
+            fetch_quiet_within(&p, Duration::from_secs(20)),
+            "通路上的那一本都抓不回来"
+        );
+
+        git(&p, &["config", "protocol.ext.allow", "always"]);
+        git(&p, &["remote", "set-url", "origin", "ext::sh -c 'sleep 30'"]);
+        let t0 = Instant::now();
+        assert!(
+            !fetch_quiet_within(&p, Duration::from_millis(300)),
+            "对端不回应，这一次却报成功"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "时限没生效，等了 {:?}",
+            t0.elapsed()
+        );
+        drop(dir);
     }
 
     /// `git lfs version` / `git lfs ls-files` as they actually print.
