@@ -2517,6 +2517,70 @@ use crate::viewport;
         assert!(app.home, "点 × 之后离开了首页");
     }
 
+    /// 顶栏 tab 能关：点右端那枚 ×，这本就从列表里消失（仓库文件不动），
+    /// 而且这一下**不能被「打开」抢走**。首页那枚 tab 上没有 ×（关掉等于没有回列表的路）。
+    #[test]
+    fn closing_a_tab_with_its_cross_removes_the_bookmark_only() {
+        let mut app = blank();
+        app.home = true;
+        let card = |name: &str| Repo {
+            id: None,
+            path: format!("/r/{name}"),
+            name: name.to_owned(),
+            added_at: None,
+            last_fetched_at: None,
+            group_name: String::new(),
+        };
+        app.repos = vec![card("alpha"), card("beta")];
+
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut out = ctx.run_ui(raw_input(Vec::new()), |ui| app.shell(ui));
+        let vis = visible_texts(&out);
+        out.textures_delta.clear();
+        // 两枚仓库 tab 各一枚 ×，首页那枚没有。
+        let crosses: Vec<Rect> = vis
+            .iter()
+            .filter(|(t, r)| t == "×" && r.center().y < HEADER_H)
+            .map(|(_, r)| *r)
+            .collect();
+        assert_eq!(crosses.len(), 2, "两枚仓库 tab 该有两枚 ×（首页那枚不许有）：{vis:?}");
+        let alpha = vis
+            .iter()
+            .find(|(t, r)| t == "alpha" && r.center().y < HEADER_H)
+            .map(|(_, r)| *r)
+            .expect("顶栏没有「alpha」那枚 tab");
+        let close = crosses
+            .iter()
+            .copied()
+            .min_by(|a, b| {
+                (a.center().x - alpha.max.x).abs().partial_cmp(&(b.center().x - alpha.max.x).abs()).unwrap()
+            })
+            .expect("alpha 那枚 tab 上没有 ×");
+        assert!(
+            (close.center().y - alpha.center().y).abs() <= 1.5,
+            "× 没钉在 tab 的中线上：× 中线 {}，字中线 {}",
+            close.center().y,
+            alpha.center().y
+        );
+        // × 得**让出**自己那一格：压到字上就是「点名字点歪了仓库就被删」。
+        assert!(
+            close.min.x >= alpha.max.x,
+            "× 压在 tab 的字上：字到 {}，× 从 {} 起",
+            alpha.max.x,
+            close.min.x
+        );
+
+        click_at(&ctx, &mut app, close.center());
+        let names: Vec<String> = app.repos.iter().map(|r| r.name.clone()).collect();
+        assert_eq!(names, vec!["beta".to_owned()], "点 × 之后列表里剩下的不是 beta：{names:?}");
+        assert!(app.repo.is_none(), "点 × 把仓库打开了（那等于「删一个又开一个」）");
+        let out = frame(&mut app);
+        let vis = visible_texts(&out);
+        assert!(!vis.iter().any(|(t, _)| t == "alpha"), "关掉的 tab 还画在顶栏：{vis:?}");
+        assert!(vis.iter().any(|(t, _)| t == "beta"), "beta 那枚 tab 跟着没了：{vis:?}");
+    }
+
     /// 移掉的正是**当前打开**的那一本：列表里没有它的卡了，顶栏也不该再挂着一枚 tab
     /// 假装它还在。判据同时钉「工作区那一份快照也放掉」——只清 `repos` 的话，顶栏 tab
     /// 还在、日志还在画，用户看到的是「没删掉」。
@@ -2793,8 +2857,12 @@ use crate::viewport;
             cards[2].min.y
         );
         // ×：每张卡一个，且落在卡的中线上、离右边 12 + 半个按钮宽的地方。
-        let crosses: Vec<Rect> =
-            visible_texts(&out).into_iter().filter(|(t, _)| t == "×").map(|(_, r)| r).collect();
+        // 只在首页正文里数——顶栏那几枚仓库 tab 右端也各有一枚 ×（2026-12-18 起 tab 能关）。
+        let crosses: Vec<Rect> = visible_texts(&out)
+            .into_iter()
+            .filter(|(t, r)| t == "×" && r.min.y > HEADER_H)
+            .map(|(_, r)| r)
+            .collect();
         assert_eq!(crosses.len(), 3, "三张卡该有三个 ×，实际 {}", crosses.len());
         for r in &cards {
             let x = crosses

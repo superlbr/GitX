@@ -1170,18 +1170,52 @@ pub(crate) fn counts_font() -> FontId {
 /// 不用 `selectable_label`：它的底色铺满整格且不带圆角，看着不像胶囊。
 /// 顶栏一枚仓库胶囊。返回 `Response` 而不是 `bool`：除了「点一下切过去」，
 /// 右键还要能挂「从列表移出」（§2.1 那条列表在首页，tab 是同一个入口的第二处）。
-pub(crate) fn repo_tab(ui: &mut egui::Ui, label: &str, active: bool) -> Response {
+/// 一枚仓库 tab 点下去的结果：点身子 = 打开，点右端那枚 × = 从列表里移出。
+pub(crate) struct TabHit {
+    /// 整颗胶囊的响应（点身子打开、右键出菜单）。
+    pub(crate) resp: Response,
+    /// 这一帧点了那枚 ×。
+    pub(crate) closed: bool,
+}
+
+/// 顶栏那枚仓库胶囊 tab。`closable` 的才有右端那枚 × ——「首页」那枚不可关：
+/// 它是回列表的路，关掉等于把自己脚下那块地刨了。
+///
+/// × 像首页卡那枚一样**一直画着**（不是悬停才现形）：用户上一轮的抱怨就是「找不到怎么删」，
+/// 藏起来等于没画。平时走辅助灰，悬停提亮。
+pub(crate) fn repo_tab(ui: &mut egui::Ui, label: &str, active: bool, closable: bool) -> TabHit {
     // 选中那一枚走真字重（预览稿 `.tab.on{font-weight:600}`）；§3.4 说 600 只有拉丁/数字吃得进
     // 真字重，仓库名正是拉丁。
     let font = tab_font(active);
     let ink = if active { ACCENT_INK } else { TEXT_SECONDARY };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
-    let (rect, resp) = ui.allocate_exact_size(vec2(tab_w(galley.size().x), TAB_PILL_H), Sense::click());
+    let extra = if closable { TAB_CLOSE_ROOM } else { 0.0 };
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(tab_w(galley.size().x) + extra, TAB_PILL_H), Sense::click());
     let p = ui.painter();
     let fill = if active { ACCENT_SOFT } else if resp.hovered() { BG_HOVER } else { Color32::TRANSPARENT };
     p.rect(rect, egui::CornerRadius::same(TAB_PILL_R), fill, Stroke::NONE, egui::StrokeKind::Inside);
     p.galley(rect.min + vec2(TAB_PILL_PAD, (rect.height() - galley.size().y) / 2.0), galley, ink);
-    resp
+    if !closable {
+        return TabHit { resp, closed: false };
+    }
+    // × 注册在胶囊**之后** = 压在它上面，点 × 不会被「打开」抢走（同首页卡那枚）。
+    let br = Rect::from_center_size(
+        pos2(rect.max.x - TAB_CLOSE_INSET - TAB_CLOSE_W / 2.0, rect.center().y),
+        vec2(TAB_CLOSE_W, TAB_CLOSE_W),
+    );
+    let b = ui.interact(br, ui.scope_id().with(("tab-close", label)), Sense::click());
+    p.text(
+        br.center(),
+        Align2::CENTER_CENTER,
+        CLOSE_GLYPH,
+        FontId::proportional(13.0),
+        if b.hovered() { TEXT_PRIMARY } else { TEXT_MUTED },
+    );
+    let closed = b
+        .on_hover_text(tr!("关闭这个 tab（只从列表移出，仓库文件不动）", "Close this tab (removes it from the list, the files stay)"))
+        .clicked();
+    TabHit { resp, closed }
 }
 
 /// tab 上那行字用哪档字重：选中走真字重，未选中走常规。收纳那本账量的必须是**画的那一档**，
@@ -1213,8 +1247,9 @@ fn ghost_galley(ui: &egui::Ui, label: &str) -> std::sync::Arc<egui::Galley> {
 
 /// 顶栏收纳那本账的三个问句：一枚画得出来的 tab 到底占多宽。**量与画同源**（`tab_w`），
 /// 所以「算下来放得下、画出来却压住右边」这一类错不会从这两行里长出来。
-pub(crate) fn repo_tab_width(ui: &egui::Ui, label: &str, active: bool) -> f32 {
+pub(crate) fn repo_tab_width(ui: &egui::Ui, label: &str, active: bool, closable: bool) -> f32 {
     tab_w(ui.painter().layout_no_wrap(label.to_owned(), tab_font(active), TEXT_SECONDARY).size().x)
+        + if closable { TAB_CLOSE_ROOM } else { 0.0 }
 }
 
 pub(crate) fn ghost_tab_width(ui: &egui::Ui, label: &str) -> f32 {

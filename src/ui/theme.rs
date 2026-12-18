@@ -37,6 +37,14 @@ pub(crate) const TAB_PILL_R: u8 = 13;
 pub(crate) const TAB_FONT: f32 = 13.0;
 /// tab 之间的间距（`.tabs{gap:6}`）。
 pub(crate) const TAB_GAP: f32 = 6.0;
+/// 仓库 tab 右端那枚 × 的命中格（18×18 里画 13pt 的字形，同首页卡那枚的档）。
+/// 仓库 tab 能关，首页那枚不能——所以这三位只算在**可关**的 tab 上。
+pub(crate) const TAB_CLOSE_W: f32 = 18.0;
+/// × 右沿到胶囊边的距离；文字与 × 之间也留 6（同 `TAB_GAP`）。
+pub(crate) const TAB_CLOSE_INSET: f32 = 4.0;
+/// 可关的 tab 要多占的那一段：字与 × 之间 6 + × 那格 18 + 右内边距 4。
+/// `repo_tab` 画多宽、`repo_tab_width` 就量多宽，收纳那本账才不会算漏。
+pub(crate) const TAB_CLOSE_ROOM: f32 = TAB_GAP + TAB_CLOSE_W + TAB_CLOSE_INSET;
 /// tab 组与动作按钮组之间那一段（预览稿 `.header{gap:14}`）。顶栏收纳那本账也要扣它。
 pub(crate) const HEADER_GROUP_GAP: f32 = 14.0;
 /// 分支名与 `↑↓` 计数之间那一段（`.branch-chip` 内部）。

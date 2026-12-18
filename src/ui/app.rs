@@ -2336,23 +2336,29 @@ impl Gitx {
                     let right_w = header_right_group_width(ui, &head);
                     let add_label = tr!("＋ 添加仓库", "+ Add repository");
                     // 首页 tab 固定在最左（§2.1）、「添加仓库」永远是最后入口，两枚都不收纳。
-                    let fixed_w = repo_tab_width(ui, home_tab(), self.home) + TAB_GAP
+                    let fixed_w = repo_tab_width(ui, home_tab(), self.home, false) + TAB_GAP
                         + ghost_tab_width(ui, &add_label) + TAB_GAP;
                     let tab_widths: Vec<f32> = repos
                         .iter()
-                        .map(|r| repo_tab_width(ui, &r.name, !self.home && current.as_deref() == Some(r.path.as_str())))
+                        .map(|r| repo_tab_width(ui, &r.name, !self.home && current.as_deref() == Some(r.path.as_str()), true))
                         .collect();
                     let (kept, needs_more) =
                         fit_header_tabs(&tab_widths, (band_w - right_w - fixed_w).max(0.0), more_tab_width(ui));
                     // 「首页」固定在仓库 tab 的**左边**，不跟着书签列表滚。选中它时仓库 tab
                     // 全部回到未选中态；点任一仓库 tab 就离开首页（`open()` 翻这一位）。
-                    if repo_tab(ui, home_tab(), self.home).clicked() {
+                    if repo_tab(ui, home_tab(), self.home, false).resp.clicked() {
                         want_home = true;
                     }
                     for r in repos.iter().take(kept) {
-                        let tab = repo_tab(ui, &r.name, !self.home && current.as_deref() == Some(r.path.as_str()));
+                        let tab = repo_tab(ui, &r.name, !self.home && current.as_deref() == Some(r.path.as_str()), true);
+                        // 点右端那枚 × = 关掉这个 tab：与首页卡片、右键菜单同一个出口
+                        // （只删书签、不动磁盘），关的若是当前这本，`remove_repo` 把工作区收回首页。
+                        if tab.closed {
+                            tab_action = Some(Action::RemoveRepo(r.path.clone()));
+                            continue;
+                        }
                         // 右键那一格和首页卡片同一个出口：只删书签、不动磁盘。
-                        tab.context_menu(|ui| {
+                        tab.resp.context_menu(|ui| {
                             ui.set_min_width(160.0);
                             if ui.button(tr!("打开", "Open")).clicked() {
                                 pick = Some(r.path.clone());
@@ -2364,7 +2370,7 @@ impl Gitx {
                                 ui.close();
                             }
                         });
-                        if tab.clicked() {
+                        if tab.resp.clicked() {
                             pick = Some(r.path.clone());
                         }
                     }
