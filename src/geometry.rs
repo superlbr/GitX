@@ -69,6 +69,7 @@ use crate::viewport;
             remote_open: Vec::new(),
             remote_all: Vec::new(),
             collapsed_groups: Vec::new(),
+            hidden_tabs: Vec::new(),
             home_drag: None,
             // 夹具没有数据库（`conn: None`），这一格只影响 `open()` 之后要不要再去摸上一次那本；
             // 默认按 `Gitx::new` 里 `Prefs::load(None)` 的结果填 true，免得夹具自己造一个新默认。
@@ -2511,27 +2512,55 @@ use crate::viewport;
         }];
         let out = frame(&mut app);
         assert!(visible_texts(&out).iter().any(|(s, _)| s == "comic"), "首页没画出那张仓库卡");
-        assert!(click_text_exact(&mut app, "×"), "首页卡片右端没有那枚 ×");
+        assert!(click_home_cross(&mut app), "首页卡片右端没有那枚 ×");
         assert!(app.repos.is_empty(), "点了 ×，仓库还在列表里");
         assert!(app.repo.is_none(), "点 × 把仓库打开了（那等于「删一个又开一个」）");
         assert!(app.home, "点 × 之后离开了首页");
     }
 
-    /// 顶栏 tab 能关：点右端那枚 ×，这本就从列表里消失（仓库文件不动），
-    /// 而且这一下**不能被「打开」抢走**。首页那枚 tab 上没有 ×（关掉等于没有回列表的路）。
+    /// 点**首页正文**里那枚 ×（卡片右端）。顶栏那枚仓库 tab 现在也有 ×，`click_text_exact("×")`
+    /// 会先点到顶栏那一枚上去（点到它只是关 tab，首页那张卡还在），所以这里按行分开取。
+    fn click_home_cross(app: &mut Gitx) -> bool {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut out = ctx.run_ui(raw_input(Vec::new()), |ui| app.shell(ui));
+        let pos = visible_texts(&out)
+            .iter()
+            .filter(|(t, r)| t == "×" && r.center().y > HEADER_H)
+            .map(|(_, r)| r.center())
+            .next();
+        out.textures_delta.clear();
+        let Some(pos) = pos else { return false };
+        click_at(&ctx, app, pos);
+        true
+    }
+
+    /// 顶栏那枚 × 的中心（关 tab 的判据都要用）：先找顶栏上那枚 tab 的字，再取它右边
+    /// 最近的那枚 ×。首页正文里的 × 不在这一行，按 `y < HEADER_H` 就已经分开了。
+    fn header_cross(app: &mut Gitx, label: &str) -> Pos2 {
+        let out = frame(app);
+        let vis = visible_texts(&out);
+        let tab = vis
+            .iter()
+            .find(|(t, r)| t == label && r.center().y < HEADER_H)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("顶栏没有「{label}」那枚 tab：{vis:?}"));
+        vis.iter()
+            .filter(|(t, r)| t == "×" && r.center().y < HEADER_H && r.center().x > tab.max.x)
+            .map(|(_, r)| *r)
+            .min_by(|a, b| (a.center().x - tab.max.x).partial_cmp(&(b.center().x - tab.max.x)).unwrap())
+            .unwrap_or_else(|| panic!("「{label}」那枚 tab 上没有 ×：{vis:?}"))
+            .center()
+    }
+
+    /// 顶栏 tab 能关，但**关 tab ≠ 从首页移出**（用户原话：「两码事」）：点右端那枚 ×，
+    /// 只把胶囊从顶栏收起来，`repos` 那份书签一本不少、首页那张卡照旧列着；再点那张卡，
+    /// tab 自己就回来。这一下也不能被「打开」抢走。首页那枚 tab 上没有 ×。
     #[test]
-    fn closing_a_tab_with_its_cross_removes_the_bookmark_only() {
+    fn closing_a_tab_hides_it_but_leaves_the_home_bookmark() {
         let mut app = blank();
         app.home = true;
-        let card = |name: &str| Repo {
-            id: None,
-            path: format!("/r/{name}"),
-            name: name.to_owned(),
-            added_at: None,
-            last_fetched_at: None,
-            group_name: String::new(),
-        };
-        app.repos = vec![card("alpha"), card("beta")];
+        app.repos = vec![shelf_repo("alpha", "/r/alpha", ""), shelf_repo("beta", "/r/beta", "")];
 
         let ctx = egui::Context::default();
         style(&ctx);
@@ -2563,7 +2592,7 @@ use crate::viewport;
             close.center().y,
             alpha.center().y
         );
-        // × 得**让出**自己那一格：压到字上就是「点名字点歪了仓库就被删」。
+        // × 得**让出**自己那一格：压到字上就是「点名字点歪了仓库就被关掉」。
         assert!(
             close.min.x >= alpha.max.x,
             "× 压在 tab 的字上：字到 {}，× 从 {} 起",
@@ -2572,13 +2601,75 @@ use crate::viewport;
         );
 
         click_at(&ctx, &mut app, close.center());
+        // 书签一本不少：关 tab 不动首页列表。
         let names: Vec<String> = app.repos.iter().map(|r| r.name.clone()).collect();
-        assert_eq!(names, vec!["beta".to_owned()], "点 × 之后列表里剩下的不是 beta：{names:?}");
-        assert!(app.repo.is_none(), "点 × 把仓库打开了（那等于「删一个又开一个」）");
-        let out = frame(&mut app);
-        let vis = visible_texts(&out);
-        assert!(!vis.iter().any(|(t, _)| t == "alpha"), "关掉的 tab 还画在顶栏：{vis:?}");
-        assert!(vis.iter().any(|(t, _)| t == "beta"), "beta 那枚 tab 跟着没了：{vis:?}");
+        assert_eq!(names, vec!["alpha".to_owned(), "beta".to_owned()], "关 tab 把首页书签也删了：{names:?}");
+        assert_eq!(app.hidden_tabs, vec!["/r/alpha".to_owned()], "关掉的那枚没记进 hidden_tabs");
+        assert!(app.repo.is_none(), "点 × 把仓库打开了（那等于「关一个又开一个」）");
+        let vis = visible_texts(&frame(&mut app));
+        let in_header = |t: &str| vis.iter().any(|(s, r)| s == t && r.center().y < HEADER_H);
+        let in_home = |t: &str| vis.iter().any(|(s, r)| s == t && r.center().y > HEADER_H);
+        assert!(!in_header("alpha"), "关掉的 tab 还画在顶栏：{vis:?}");
+        assert!(in_header("beta"), "beta 那枚 tab 跟着没了：{vis:?}");
+        assert!(in_home("alpha"), "首页那张 alpha 卡也被一起收走了（两码事）：{vis:?}");
+
+        // 再点首页那张卡 = 打开它，那枚 tab 自己就回来了（不用手动「还原」）。
+        assert!(click_text_exact(&mut app, "alpha"), "首页那张 alpha 卡点不开");
+        assert!(app.hidden_tabs.is_empty(), "从首页打开之后那枚 tab 还关着");
+        assert_eq!(app.repo.as_deref(), Some("/r/alpha"), "点了卡没打开这本");
+        assert!(app.home == false, "从首页点了卡却还停在首页");
+        assert!(in_header_visible(&mut app, "alpha"), "回到仓库视图，顶栏却没画那枚 tab");
+
+        // 关的若是**当前打开**的那本：工作区收回首页，书签依旧一本不少。
+        let cross = header_cross(&mut app, "alpha");
+        click_at(&ctx, &mut app, cross);
+        assert!(app.home, "关掉当前这本的 tab，工作区没收回首页");
+        assert!(app.repo.is_none(), "关掉当前这本的 tab，工作区还挂着它");
+        let names: Vec<String> = app.repos.iter().map(|r| r.name.clone()).collect();
+        assert_eq!(names, vec!["alpha".to_owned(), "beta".to_owned()], "关当前这枚 tab 顺手删了书签：{names:?}");
+    }
+
+    /// 顶栏上这会儿画没画某枚 tab（按 `visible_texts` 的顶栏那一行判）。
+    fn in_header_visible(app: &mut Gitx, label: &str) -> bool {
+        visible_texts(&frame(app)).iter().any(|(t, r)| t == label && r.center().y < HEADER_H)
+    }
+
+    /// 关掉的 tab 落库：下一次开窗（`load_hidden_tabs`）那本还是收着的，首页那份书签还在。
+    /// 与「从列表移出」分开钉，因为两条动作的落库键不同（`gitx_hidden_tabs` / `repos` 表）。
+    #[test]
+    fn a_closed_tab_stays_closed_after_a_restart() {
+        let db_file = temp_db("hidden_tabs");
+        let mut app = blank();
+        app.home = true;
+        app.conn = Some(db::open(db_file.to_str().expect("utf-8 路径")).expect("临时库"));
+        let shelf = vec![shelf_repo("alpha", "/r/alpha", ""), shelf_repo("beta", "/r/beta", "")];
+        app.repos = shelf.clone();
+        let cross = header_cross(&mut app, "alpha");
+        let ctx = egui::Context::default();
+        style(&ctx);
+        click_at(&ctx, &mut app, cross);
+        let stored = db::get_setting(app.conn.as_ref().unwrap(), KEY_HIDDEN_TABS).ok().flatten();
+        let paths: Vec<String> =
+            serde_json::from_str(stored.as_deref().expect("关了 tab 没落库")).expect("落库的不是 JSON 数组");
+        assert_eq!(paths, vec!["/r/alpha".to_owned()], "关掉哪一枚没整份写进 settings");
+
+        // 「重启」：同一个库读回来（`Gitx::new` 走的就是 `load_hidden_tabs`）。
+        drop(app.conn.take());
+        let mut again = blank();
+        again.home = true;
+        again.conn = Some(db::open(db_file.to_str().expect("utf-8 路径")).expect("临时库"));
+        again.repos = shelf;
+        again.hidden_tabs = load_hidden_tabs(again.conn.as_ref());
+        let vis = visible_texts(&frame(&mut again));
+        assert!(
+            !vis.iter().any(|(t, r)| t == "alpha" && r.center().y < HEADER_H),
+            "重启之后那枚关掉的 tab 又冒出来了：{vis:?}"
+        );
+        assert!(
+            vis.iter().any(|(t, r)| t == "alpha" && r.center().y > HEADER_H),
+            "重启之后首页那张 alpha 卡也没了（书签还在才对）：{vis:?}"
+        );
+        assert!(vis.iter().any(|(t, r)| t == "beta" && r.center().y < HEADER_H), "另一枚 tab 跟着没了");
     }
 
     /// 移掉的正是**当前打开**的那一本：列表里没有它的卡了，顶栏也不该再挂着一枚 tab
@@ -2596,7 +2687,7 @@ use crate::viewport;
             last_fetched_at: None,
             group_name: String::new(),
         }];
-        assert!(click_text_exact(&mut app, "×"), "首页卡片右端没有那枚 ×");
+        assert!(click_home_cross(&mut app), "首页卡片右端没有那枚 ×");
         assert!(app.repos.is_empty(), "点了 ×，仓库还在列表里");
         assert!(app.repo.is_none(), "移出当前仓库之后它还是「当前仓库」");
         assert!(app.snap.is_none(), "移出当前仓库之后快照还挂着，日志/状态栏照旧画它");

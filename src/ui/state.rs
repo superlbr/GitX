@@ -171,6 +171,8 @@ pub(crate) enum Action {
     /// 从首页那列书签里移出一本仓库。**只删列表里那一行，磁盘上的仓库一个字不动**。
     /// 和「添加已有仓库」同一条理由走在 `repo` 守卫之前：手上还没仓库时，首页那一格照样
     /// 要能点得动。因为它不碰工作区、也不丢任何文件，所以不过确认卡（见 `needs_confirm`）。
+    /// 关掉顶栏这枚 tab：只收起胶囊，首页那份书签原样留着（`remove_repo` 才是连书签一起删）。
+    CloseTab(String),
     RemoveRepo(String),
     /// 把一本仓库放进某个分组；`group` 给空串 = 移出分组、回「未分组」。
     /// 分组没有组表（`db.rs` 那段注释）：`repos.group_name` 这一列就是组的全部。
@@ -632,6 +634,28 @@ fn flag(value: &str, default: bool) -> bool {
 /// 落到库里仍是纯 ASCII。读不回来（旧版本写坏、手工改过库）就按「全摊开」走，
 /// 不让一次坏值把首页永久钉死。
 pub(crate) const KEY_HOME_COLLAPSED: &str = "gitx_home_collapsed";
+
+/// 关掉的仓库 tab（路径）。**只从顶栏收起，首页那份书签还在**——两码事：
+/// 书签说的是「这台机器上有哪些仓库」，tab 说的是「这会儿开着哪几本」。
+///
+/// 存库的理由与折叠同一档：关掉的 tab 重启之后不该自己冒出来；而「从列表移出」是另一件事，
+/// 它连书签一起删（`remove_repo` 顺手把这本从这份名单里摘掉）。
+pub(crate) const KEY_HIDDEN_TABS: &str = "gitx_hidden_tabs";
+
+pub(crate) fn load_hidden_tabs(conn: Option<&Connection>) -> Vec<String> {
+    let Some(c) = conn else { return Vec::new() };
+    db::get_setting(c, KEY_HIDDEN_TABS)
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_hidden_tabs(conn: Option<&Connection>, paths: &[String]) {
+    let Some(c) = conn else { return };
+    let Ok(json) = serde_json::to_string(paths) else { return };
+    let _ = db::set_setting(c, KEY_HIDDEN_TABS, &json);
+}
 
 pub(crate) fn load_collapsed(conn: Option<&Connection>) -> Vec<String> {
     let Some(c) = conn else { return Vec::new() };
@@ -1350,6 +1374,9 @@ pub struct Gitx {
     /// （`load_collapsed` / `save_collapsed`，键 `gitx_home_collapsed`）：折一下立刻落库，
     /// 下次开窗还是这一副样子——每次重开都要重折一遍正是用户提的那件事。
     pub(crate) collapsed_groups: Vec<String>,
+    /// 顶栏**关掉**的那几枚 tab（路径）。与「从列表移出」是两码事：这里只收起顶栏那枚胶囊，
+    /// 首页那份书签原样留着（点首页卡就把它拿回来）。落库，键 `gitx_hidden_tabs`。
+    pub(crate) hidden_tabs: Vec<String>,
     /// 首页上一张正被拖着走的仓库卡；`None` = 谁也没在拖。落点在 `home_page` 收帧时判：
     /// 拖到某个组头上松手 = 把那一本放进那一组。
     pub(crate) home_drag: Option<String>,

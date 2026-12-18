@@ -235,6 +235,8 @@ impl Gitx {
         let log_cols = ColW::load(conn.as_ref());
         // 折叠状态同理：它也要在构造之前从那张表里读出来。
         let collapsed_groups = load_collapsed(conn.as_ref());
+        // 顶栏关掉的那几枚 tab 也一样：在构造之前读，之后才放得进结构体。
+        let hidden_tabs = load_hidden_tabs(conn.as_ref());
         let mut app = Gitx {
             conn,
             repos,
@@ -307,6 +309,7 @@ impl Gitx {
             remote_open: default_remote_open(),
             remote_all: Vec::new(),
             collapsed_groups,
+            hidden_tabs,
             home_drag: None,
             tx,
             rx,
@@ -314,6 +317,9 @@ impl Gitx {
         // 库里可能还留着已经不存在的组（仓库被另一次会话 / 另一个客户端删掉了）的折叠键：
         // 开窗先对一遍，免得以后真出现同名的组时它一出生就是折着的。
         app.prune_collapsed_groups();
+        // 同一条道理：书签被别的会话删掉之后，它的「关着」记录也该跟着走——
+        // 留着的话，以后重新添加同一个路径会一进来就是收起的。
+        app.prune_hidden_tabs();
         // 上次开过的仓库直接恢复（存在 core 那张 settings 表里，和 React 版共用同一份）。
         // 偏好卡上那枚开关关掉之后，这条路整个不走——不是「恢复后再关掉」。
         if app.restore_last {
@@ -386,6 +392,8 @@ impl Gitx {
             }
         }
         self.repos.retain(|r| r.path != path);
+        // 书签删掉了，「关着」那条记录也没有意义了（`prune_hidden_tabs` 同一个口径）。
+        self.prune_hidden_tabs();
         if self.repo.as_deref() == Some(path) {
             self.repo = None;
             self.snap = None;
@@ -481,6 +489,48 @@ impl Gitx {
         save_collapsed(self.conn.as_ref(), &self.collapsed_groups);
     }
 
+    /// 这一本仓库的 tab 现在是关着的吗（收起 = 顶栏不画那枚胶囊，书签还在）。
+    fn tab_hidden(&self, path: &str) -> bool {
+        self.hidden_tabs.iter().any(|p| p == path)
+    }
+
+    /// 打开一本就把它那枚 tab 拿回来：首页卡、最近打开、添加仓库、克隆回来都走 `open`，
+    /// 所以在 `open_from` 入口处统一翻这一位。
+    fn show_tab(&mut self, path: &str) {
+        if let Some(i) = self.hidden_tabs.iter().position(|p| p == path) {
+            self.hidden_tabs.remove(i);
+            self.persist_hidden_tabs();
+        }
+    }
+
+    /// 关掉顶栏这一枚 tab：**只收起胶囊**，首页那份书签原样留着（两码事）。
+    /// 关的若是当前这本，工作区收回首页——但仓库还在列表里，点一下它的卡就回来了。
+    fn close_tab(&mut self, path: &str) {
+        if !self.tab_hidden(path) {
+            self.hidden_tabs.push(path.to_owned());
+            self.persist_hidden_tabs();
+        }
+        if self.repo.as_deref() == Some(path) {
+            self.repo = None;
+            self.snap = None;
+            self.home = true;
+        }
+    }
+
+    /// 书签没了（「从列表移出」）就把「关着」那条记录一起摘掉（同 `prune_collapsed_groups`）。
+    fn prune_hidden_tabs(&mut self) {
+        let before = self.hidden_tabs.len();
+        self.hidden_tabs.retain(|p| self.repos.iter().any(|r| &r.path == p));
+        if self.hidden_tabs.len() != before {
+            self.persist_hidden_tabs();
+        }
+    }
+
+    /// 整份重写（同 `persist_collapsed`）：写进去的永远是目前这份完整名单。
+    fn persist_hidden_tabs(&self) {
+        save_hidden_tabs(self.conn.as_ref(), &self.hidden_tabs);
+    }
+
     /// 打开仓库，但**不碰网络**：换排序 / 换范围 / 动作落地后的重取都走这一档。
     /// 用户主动「打开某一本仓库」那一族入口走 [`open_fresh`]。
     pub(crate) fn open(&mut self, path: &str) {
@@ -497,6 +547,8 @@ impl Gitx {
     }
 
     fn open_from(&mut self, path: &str, fresh: bool) {
+        // 打开一本 = 它那枚 tab 回到顶栏：关掉过的那本从首页卡再点进来，不该「开着却看不见」。
+        self.show_tab(path);
         self.repo = Some(path.to_string());
         // 打开仓库 = 离开首页。正在拖的那一张也跟着作废：它属于首页，离开了就不该
         // 在回来时还粘在指针上。
@@ -1134,6 +1186,13 @@ impl Gitx {
             }
             // 首页那列书签与分组：改的只是 `repos` 表，不碰任何仓库的工作区。放在
             // `repo` 守卫之前，是因为首页本来就可能还没有「当前仓库」。
+            // 「关掉顶栏那枚 tab」和「从列表移出」是两件事，所以是两条动作：前者只收起胶囊，
+            // 书签还在首页；后者连书签一起删。两条都放在 `repo` 守卫之前（首页可能没开仓库）。
+            Action::CloseTab(path) => {
+                let path = path.clone();
+                self.close_tab(&path);
+                return true;
+            }
             Action::RemoveRepo(path) => {
                 let path = path.clone();
                 self.remove_repo(&path);
@@ -1307,7 +1366,7 @@ impl Gitx {
                 // 用 `Err` 而不是 `unreachable!`，因为线程里 panic 会把 `tx` 一起带走，
                 // `busy` 就永远没人落了——报错至少把牌子落回工作区。
                 Action::Clone { .. } | Action::Init { .. } | Action::AddExisting { .. }
-                | Action::RemoveRepo(_) | Action::SetRepoGroup { .. } | Action::RenameGroup { .. }
+                | Action::CloseTab(_) | Action::RemoveRepo(_) | Action::SetRepoGroup { .. } | Action::RenameGroup { .. }
                 | Action::Archive(_) => Err(
                     GitxError::Other(tr!(
                         "开仓库和归档那几条不该走到这条路上（act 的守卫被挪了）",
@@ -2305,6 +2364,9 @@ impl Gitx {
         let mut tab_action: Option<Action> = None;
         let current = self.repo.clone();
         let repos = self.repos.clone();
+        // 「关掉」的那几枚不画——书签仍在 `repos` 里、首页照旧列着（两码事）。
+        let hidden = self.hidden_tabs.clone();
+        let repos: Vec<Repo> = repos.into_iter().filter(|r| !hidden.contains(&r.path)).collect();
         // 分支那一格拆成两段：名字是次要灰，`↑n ↓m` 是主色 + 真字重（预览稿 `.branch-chip b`）。
         // 没有上游时一个数字都不许出现（契约：绝不显示 ↑0 ↓0）。
         let head: Option<(String, Option<String>)> = self.snap.as_ref().map(|s| {
@@ -2351,10 +2413,10 @@ impl Gitx {
                     }
                     for r in repos.iter().take(kept) {
                         let tab = repo_tab(ui, &r.name, !self.home && current.as_deref() == Some(r.path.as_str()), true);
-                        // 点右端那枚 × = 关掉这个 tab：与首页卡片、右键菜单同一个出口
-                        // （只删书签、不动磁盘），关的若是当前这本，`remove_repo` 把工作区收回首页。
+                        // 点右端那枚 × = 关掉这个 tab：**只收起顶栏这一枚**，首页那份书签原样留着
+                        // （两码事）。关的若是当前这本，`close_tab` 把工作区收回首页。
                         if tab.closed {
-                            tab_action = Some(Action::RemoveRepo(r.path.clone()));
+                            tab_action = Some(Action::CloseTab(r.path.clone()));
                             continue;
                         }
                         // 右键那一格和首页卡片同一个出口：只删书签、不动磁盘。
@@ -2365,6 +2427,11 @@ impl Gitx {
                                 ui.close();
                             }
                             ui.separator();
+                            if ui.button(tr!("关闭 tab", "Close tab")).clicked() {
+                                tab_action = Some(Action::CloseTab(r.path.clone()));
+                                ui.close();
+                            }
+                            // 入口里两个「关」是两码事，所以菜单上并排摆、各说各的落点。
                             if ui.button(tr!("从列表移出", "Remove from list")).clicked() {
                                 tab_action = Some(Action::RemoveRepo(r.path.clone()));
                                 ui.close();
