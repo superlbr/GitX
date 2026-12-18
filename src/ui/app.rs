@@ -589,6 +589,30 @@ impl Gitx {
         self.schedule_fetch(&repo);
     }
 
+    /// 抓成功了就把这一笔记到库和内存里的 `repos` 上：首页卡片那句「N 分钟前抓过」靠它。
+    ///
+    /// 失败不落——`last_fetched_at` 说的是「远端 refs 最后一次**被刷新**是何时」，
+    /// 没刷新就别把那句话往后拨。库里那一格是重启后还在的；内存里这份是当前这帧要画的，
+    /// 少改它就得整表重读一遍 `list_repos` 才看得见新的年龄。
+    fn stamp_fetched(&mut self, repo: &str) {
+        let stamp = match &self.conn {
+            Some(c) => match db::mark_fetched(c, repo) {
+                Ok(s) => s,
+                Err(e) => {
+                    // 落库失败不该拖垮界面：内存里那份照写，这一帧的卡片仍然是新的。
+                    eprintln!("gitx-app: 记不下「刚抓过」({repo}): {e}");
+                    db::now_stamp()
+                }
+            },
+            None => db::now_stamp(),
+        };
+        for r in &mut self.repos {
+            if r.path == repo {
+                r.last_fetched_at = Some(stamp.clone());
+            }
+        }
+    }
+
     /// 排队到点就在这一帧发出去（返回下一次到点的期限给 `request_repaint_after`）。
     ///
     /// 到点时**再对一眼仓库**：排着队的那一阵用户可能又开了别的仓库，而那一本没通过
@@ -1294,6 +1318,13 @@ impl Gitx {
             // 推送这一路单独走 `Msg::PushDone`，让状态栏报「正在推送 / 推送完成 / 推送失败」，
             // 而不是只弹一条 toast。`CommitAndPush` 也是推送。
             let is_push = matches!(action, Action::PushRefs { .. } | Action::CommitAndPush { .. });
+            // 手点「抓取」也算抓过：同一格回执（`Msg::Fetched`）和同一笔账（`last_fetched_at`），
+            // 后台那一路由 `spawn_fetch` 自己发。失败也发，`ok: false` 那一半只收口状态栏，
+            // 不落账。
+            let is_fetch = matches!(action, Action::Fetch | Action::FetchRemote(_));
+            if is_fetch {
+                let _ = tx.send(Msg::Fetched { repo: repo.clone(), ok: r.is_ok() });
+            }
             match r {
                 Ok(()) => {
                     // 「回滚区块 / 回滚这一行」的落点在工作区，而用户正看着那条提交的差异——
@@ -2157,6 +2188,11 @@ impl Gitx {
                     }
                 }
                 Msg::Fetched { repo, ok } => {
+                    // 「这一本最后一次抓成功是何时」跟眼下看着哪一本无关，所以先落账再看焦点：
+                    // 在 A 上抓完立刻切到 B，A 的首页卡片也得说实话。
+                    if ok {
+                        self.stamp_fetched(&repo);
+                    }
                     if self.repo.as_deref() != Some(repo.as_str()) {
                         continue;
                     }
@@ -3027,6 +3063,9 @@ impl Gitx {
 
         let repos = self.repos.clone();
         let current = self.repo.clone();
+        // 「多久以前抓过」那句话要一个「现在」。整页算一次，别每张卡各取一次：
+        // 同一帧里两张卡差出几毫秒，边上那张写着「1 分钟前」这张写着「刚刚」会很怪。
+        let now = chrono::Local::now();
         // 当前仓库那一行右端的备注：分支 + 只在有上游时出现的 ↑↓。
         let current_note = self
             .snap
@@ -3165,11 +3204,15 @@ impl Gitx {
                                     }
                                     for r in members {
                                         let is_current = current.as_deref() == Some(r.path.as_str());
-                                        let note = if is_current { current_note.as_str() } else { "" };
+                                        let note = if is_current {
+                                            current_note.clone()
+                                        } else {
+                                            fetched_age(now, r.last_fetched_at.as_deref())
+                                        };
                                         home_repo_row(
                                             ui,
                                             r,
-                                            note,
+                                            &note,
                                             is_current,
                                             &groups,
                                             &mut open_repo,
@@ -3186,11 +3229,15 @@ impl Gitx {
                                 if !loose.is_empty() && groups.is_empty() {
                                     for r in loose {
                                         let is_current = current.as_deref() == Some(r.path.as_str());
-                                        let note = if is_current { current_note.as_str() } else { "" };
+                                        let note = if is_current {
+                                            current_note.clone()
+                                        } else {
+                                            fetched_age(now, r.last_fetched_at.as_deref())
+                                        };
                                         home_repo_row(
                                             ui,
                                             r,
-                                            note,
+                                            &note,
                                             is_current,
                                             &groups,
                                             &mut open_repo,
@@ -3215,11 +3262,15 @@ impl Gitx {
                                     if !folded {
                                         for r in loose {
                                             let is_current = current.as_deref() == Some(r.path.as_str());
-                                            let note = if is_current { current_note.as_str() } else { "" };
+                                            let note = if is_current {
+                                                current_note.clone()
+                                            } else {
+                                                fetched_age(now, r.last_fetched_at.as_deref())
+                                            };
                                             home_repo_row(
                                                 ui,
                                                 r,
-                                                note,
+                                                &note,
                                                 is_current,
                                                 &groups,
                                                 &mut open_repo,

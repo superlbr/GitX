@@ -110,13 +110,22 @@ pub fn list_groups(conn: &Connection) -> Result<Vec<String>> {
 
 /// Remember that this repo's remote refs were just refreshed. Only a fetch that
 /// actually completed should call this — a failed one leaves the age honest.
-pub fn mark_fetched(conn: &Connection, path: &str) -> Result<()> {
-    let now = Local::now().to_rfc3339();
+///
+/// 交回写下去的那个时刻：界面里那份 `repos` 是启动时读的，不改它就得整表重读一遍
+/// 才画得出「刚抓过」。返回串和库里那一格逐字节一致（同一次 `now_stamp`）。
+pub fn mark_fetched(conn: &Connection, path: &str) -> Result<String> {
+    let now = now_stamp();
     conn.execute(
         "UPDATE repos SET last_fetched_at = ?2 WHERE path = ?1",
         params![path, now],
     )?;
-    Ok(())
+    Ok(now)
+}
+
+/// 「这一刻」的字面量：RFC3339、本地时区。`last_fetched_at` 那一列的口径就这一处定义，
+/// 写库和「没有库时也要把内存那一份写对」共用它，两处差一秒都会让卡片显示成负年龄。
+pub fn now_stamp() -> String {
+    Local::now().to_rfc3339()
 }
 
 pub fn list_repos(conn: &Connection) -> Result<Vec<Repo>> {

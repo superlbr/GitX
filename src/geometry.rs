@@ -2618,6 +2618,106 @@ use crate::viewport;
         assert!(!vis.iter().any(|(s, _)| s == "未分组"), "没有组时还画了「未分组」标题");
     }
 
+    /// 首页卡片右下角那句「多久以前抓过」：按 `last_fetched_at` 分三档说，
+    /// 从没抓过的不编一句话；**当前这一本**仍旧说分支（那一角只有一格）。
+    #[test]
+    fn a_home_card_says_how_long_ago_that_repo_was_fetched() {
+        let mut app = blank();
+        app.home = true;
+        let now = chrono::Local::now();
+        let ago = |d: chrono::Duration| Some((now - d).to_rfc3339());
+        let card = |name: &str, when: Option<String>| Repo {
+            id: None,
+            path: format!("/r/{name}"),
+            name: name.to_owned(),
+            added_at: None,
+            last_fetched_at: when,
+            group_name: String::new(),
+        };
+        app.repos = vec![
+            card("fresh", ago(chrono::Duration::seconds(5))),
+            card("old", ago(chrono::Duration::minutes(180))),
+            card("ancient", ago(chrono::Duration::hours(50))),
+            card("never", None),
+        ];
+        let out = frame(&mut app);
+        let vis = visible_texts(&out);
+        let has = |t: &str| vis.iter().any(|(s, _)| s == t);
+        assert!(has("刚刚抓过"), "五分钟以内那本没说「刚刚抓过」：{vis:?}");
+        assert!(has("3 小时前抓过"), "三小时前那本没按小时说：{vis:?}");
+        assert!(has("2 天前抓过"), "五十小时前那本没按天说：{vis:?}");
+        // 从没抓过的那本**一句都不说**：它第一次打开就会抓一次，写「从没抓过」只是告示。
+        assert!(
+            !vis.iter().any(|(s, _)| s.contains("从没")),
+            "没抓过的那本被编了一句话：{vis:?}"
+        );
+
+        // 当前这一本那一角留给分支名：不能同时塞两种「现在是什么情况」。
+        app.repo = Some("/r/fresh".to_owned());
+        let out = frame(&mut app);
+        let vis = visible_texts(&out);
+        assert!(
+            !vis.iter().any(|(s, _)| s == "刚刚抓过"),
+            "当前那本的备注格被「刚抓过」抢了：{vis:?}"
+        );
+    }
+
+    /// 抓成功才落账：`Msg::Fetched { ok: true }` 之后库和内存那两份都得记上，
+    /// `ok: false` 一个字都不许动——那一列说的是「远端 refs 最后一次被刷新」。
+    #[test]
+    fn a_finished_fetch_stamps_the_age_but_a_failed_one_leaves_it() {
+        let dir = scratch_repo("stamp");
+        let path = dir.to_str().expect("utf-8 路径").to_owned();
+        let dbp = std::env::temp_dir().join(format!("gitx-stamp-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&dbp);
+        let conn = db::open(dbp.to_str().expect("utf-8 路径")).expect("建库");
+        db::add_repo(&conn, &path, "stamp").expect("放一本进去");
+
+        let mut app = blank();
+        app.repos = db::list_repos(&conn).expect("读回来");
+        assert_eq!(app.repos.len(), 1);
+        assert!(app.repos[0].last_fetched_at.is_none(), "夹具里这本还没抓过");
+        app.conn = Some(conn);
+
+        app.tx.send(Msg::Fetched { repo: path.clone(), ok: true }).expect("送得进去");
+        frame(&mut app);
+        assert!(
+            app.repos[0].last_fetched_at.is_some(),
+            "抓成功了，首页卡片读的那份却没记上"
+        );
+        let stored = db::list_repos(app.conn.as_ref().unwrap()).expect("读库")[0]
+            .last_fetched_at
+            .clone();
+        assert!(stored.is_some(), "库里的 last_fetched_at 没写");
+        assert_eq!(
+            stored, app.repos[0].last_fetched_at,
+            "库和界面那两份写成了两个时刻"
+        );
+
+        // 失败那一次把两处都清空再发：不许借失败把年龄往后拨。
+        app.repos[0].last_fetched_at = None;
+        app.conn
+            .as_ref()
+            .unwrap()
+            .execute("UPDATE repos SET last_fetched_at = NULL", [])
+            .expect("清空库");
+        app.tx.send(Msg::Fetched { repo: path.clone(), ok: false }).expect("送得进去");
+        frame(&mut app);
+        assert!(
+            app.repos[0].last_fetched_at.is_none(),
+            "没抓成却把「刚抓过」写上了"
+        );
+        assert!(
+            db::list_repos(app.conn.as_ref().unwrap()).expect("读库")[0]
+                .last_fetched_at
+                .is_none(),
+            "没抓成却把库里的那一格写了"
+        );
+
+        let _ = std::fs::remove_file(&dbp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 「新建分组」那张卡把打的字变成「把这一本放进去」那条动作；空名字和
     /// 「未分组」都按不动——后者是空串在界面上的说法，真起一个同名组会出现两个「未分组」。
     #[test]

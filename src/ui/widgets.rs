@@ -1255,6 +1255,25 @@ pub(crate) struct HomeCardHit {
     pub(crate) remove: bool,
 }
 
+/// 首页卡右下角那句「这一份有多旧」。
+///
+/// 口径：说的是 `last_fetched_at`，也就是**远端 refs 最后一次被刷新**的时刻，不是「上次打开」。
+/// 从没抓过（`None`）就什么都不说：第一次打开这本仓库本来就会抓一次，写着「从没抓过」只是
+/// 一句用户没法处理的告示。时钟往回跳（负年龄）读作「刚刚抓过」，不写负数。
+pub(crate) fn fetched_age(now: chrono::DateTime<chrono::Local>, stamp: Option<&str>) -> String {
+    let Some(stamp) = stamp else { return String::new() };
+    let Ok(then) = chrono::DateTime::parse_from_rfc3339(stamp) else { return String::new() };
+    let secs = (now - then.with_timezone(&chrono::Local)).num_seconds().max(0);
+    match secs {
+        0..=59 => tr!("刚刚抓过", "fetched just now").to_owned(),
+        60..=3599 => tr!(format!("{} 分钟前抓过", secs / 60), format!("fetched {}m ago", secs / 60)).to_owned(),
+        3600..=86399 => {
+            tr!(format!("{} 小时前抓过", secs / 3600), format!("fetched {}h ago", secs / 3600)).to_owned()
+        }
+        _ => tr!(format!("{} 天前抓过", secs / 86400), format!("fetched {}d ago", secs / 86400)).to_owned(),
+    }
+}
+
 pub(crate) fn home_repo_card(
     ui: &mut egui::Ui,
     name: &str,
@@ -1285,21 +1304,31 @@ pub(crate) fn home_repo_card(
         Stroke::new(1.0, edge),
         egui::StrokeKind::Inside,
     );
+    // 右下角那句备注（「当前」/「3 分钟前抓过」）也算它自己的一格：路径只能画到它左边。
+    // 不量的话，长路径会从备注底下穿过去——首页那版叠字就是这么来的。
+    let note_font = FontId::proportional(11.0);
+    let note_w = if note.is_empty() {
+        0.0
+    } else {
+        ui.painter().layout_no_wrap(note.to_owned(), note_font.clone(), TEXT_MUTED).size().x + 10.0
+    };
     // 文字只画到 × 那一格之前：长路径被裁掉，而不是从按钮底下穿过去。
     let text = Rect::from_min_max(
         pos2(rect.min.x + 12.0, rect.min.y),
-        pos2(rect.max.x - 12.0 - HOME_CARD_ACT, rect.max.y),
+        pos2((rect.max.x - 12.0 - HOME_CARD_ACT - note_w).max(rect.min.x + 24.0), rect.max.y),
     );
     let tp = ui.painter().with_clip_rect(text);
     let name_font = FontId::new(14.0, crate::ui::fonts::semibold_family());
     tp.text(pos2(text.min.x, rect.min.y + 8.0), Align2::LEFT_TOP, name, name_font, TEXT_PRIMARY);
     tp.text(pos2(text.min.x, rect.max.y - 8.0), Align2::LEFT_BOTTOM, path, FontId::proportional(11.0), TEXT_MUTED);
+    // 备注那一格**不在**路径的裁剪框里（那个框正好到它左缘为止），得自己给个裁剪：
+    // 借 `tp` 画的话它整句会被裁掉，卡片上看起来就是「什么都没写」。
     if !note.is_empty() {
-        tp.text(
-            pos2(text.max.x, rect.max.y - 8.0),
+        ui.painter().with_clip_rect(rect).text(
+            pos2(rect.max.x - 12.0 - HOME_CARD_ACT, rect.max.y - 8.0),
             Align2::RIGHT_BOTTOM,
             note,
-            FontId::proportional(11.0),
+            note_font,
             TEXT_MUTED,
         );
     }
