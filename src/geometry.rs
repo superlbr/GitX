@@ -29,6 +29,8 @@ use crate::viewport;
         Gitx {
             push_state: None,
             fetch_state: None,
+            fetch_due: None,
+            last_fetch: std::collections::HashMap::new(),
             conn: None,
             repos: Vec::new(),
             repo: snap.as_ref().map(|_| "/fixture".to_owned()),
@@ -4262,6 +4264,16 @@ use crate::viewport;
         frames
     }
 
+    /// 让壳自己跑一阵子真钟（至少 `dur`）。`pump` 等的是「发生了」，节流那两条判据
+    /// 要的是「这段时间里什么都没发生」——反向等不了，只能给一段钟然后断言没有。
+    fn idle(app: &mut Gitx, dur: std::time::Duration) {
+        let end = std::time::Instant::now() + dur;
+        while std::time::Instant::now() < end {
+            frame(app);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     /// 打开真仓库，等到快照落地。
     fn open_repo(tag: &str) -> (Gitx, std::path::PathBuf) {
         let dir = scratch_repo(tag);
@@ -4405,8 +4417,9 @@ use crate::viewport;
             visible_texts(&out)
         );
 
-        // 再点一次**同一枚** tab：人已经在看这一本了，去远端又推了一条——这一下也得抓。
-        // 「打开」不是只有「从没开过」那一次，切回来/再点一下都是同一条入口。
+        // 再点一次**同一枚** tab：刚抓过 5 分钟之内，这一下**不该**再问远端
+        // （`FETCH_GAP`）。它和「切回来要抓」只差一个时间条件，写丢了就是每次点 tab
+        // 都拿一次网络往返换一份不会变的列表。
         let other = root.join("other");
         std::fs::write(other.join("c.txt"), "又一条\n").unwrap();
         git_in(&other, &["add", "-A"]);
@@ -4414,12 +4427,93 @@ use crate::viewport;
         git_in(&other, &["push", "-q", "origin", "main"]);
         let at = locate(&ctx, &mut app, "tabrepo").expect("再点那一下找不到 tab 了");
         click_at(&ctx, &mut app, at);
+        // 排队那 350ms 也走过一遍：到点了也不该有请求发出去。
+        idle(&mut app, FETCH_DEBOUNCE + std::time::Duration::from_millis(250));
+        assert!(
+            app.snap.as_ref().unwrap().commits.iter().all(|c| c.subject != "远端第二条"),
+            "5 分钟之内又抓了一遍远端"
+        );
+        assert_eq!(app.snap.as_ref().unwrap().status.behind, 1, "5 分钟之内又抓了一遍远端");
+
+        // 把「上次抓过」往前拨到 5 分钟以外：同一下点击就该真的去抓了。
+        // 这条把上一段钉成「只差时间条件」——不是那一下点击根本没被接住。
+        app.last_fetch.insert(
+            path.clone(),
+            std::time::Instant::now() - FETCH_GAP - std::time::Duration::from_secs(1),
+        );
+        let at = locate(&ctx, &mut app, "tabrepo").expect("过点之后再点，找不到 tab 了");
+        click_at(&ctx, &mut app, at);
         pump(&mut app, |a| {
             a.snap.as_ref().map(|s| s.commits.iter().any(|c| c.subject == "远端第二条")).unwrap_or(false)
         });
-        assert_eq!(app.snap.as_ref().unwrap().status.behind, 2, "再点 tab 没把第二条抓回来");
+        assert_eq!(app.snap.as_ref().unwrap().status.behind, 2, "过了 5 分钟点 tab 还是没抓");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// 抓不到也要说一句。抓一次之后 5 分钟之内不会再自己抓（`FETCH_GAP`），
+    /// 那段安静期里「没抓到远端」是用户唯一能得知列表不是最新的地方——
+    /// 只报成功的话，离线打开仓库看到的是一份陈列表配一句「已抓取」。
+    #[test]
+    fn a_failed_fetch_says_so_instead_of_pretending() {
+        let (local, root) = remote_ahead_repo("fail");
+        // 远端地址指向一条不存在的路：`git fetch --all` 立刻失败，不碰网络也不等超时。
+        git_in(&local, &["remote", "set-url", "origin", "/nonexistent/gitx-origin.git"]);
+        let path = local.to_str().expect("utf-8 路径").to_owned();
+        let mut app = blank();
+        app.open_fresh(&path);
+        pump(&mut app, |a| matches!(a.fetch_state, Some(FetchPhase::Failed(_))));
+        let out = frame(&mut app);
+        assert!(
+            visible_texts(&out).iter().any(|(s, _)| s == "没抓到远端"),
+            "抓失败了状态栏没说一句：{:?}",
+            visible_texts(&out)
+        );
+        // 失败不弹 toast：离线打开仓库是常态，不该每次开仓库都糊一条横幅。
+        assert!(app.note.is_none(), "抓失败弹了 toast：{:?}", app.note);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// 连着开两本：只有最后停留那一本真的抓。前一那一本一个请求都不该发——
+    /// 一串切换里每本都抓一次，换来的是几次没人看的网络往返（`FETCH_DEBOUNCE`）。
+    ///
+    /// 前一本**没抓过**这件事只能从它自己的列表看出来：它那边「远端已经推了、本地没拉」
+    /// 的那条不在，`behind` 还是 0。真抓了的话这两条都会变。
+    #[test]
+    fn switching_tabs_quickly_fetches_only_the_last_one() {
+        let (first, first_root) = remote_ahead_repo("switch-a");
+        let (second, second_root) = remote_ahead_repo("switch-b");
+        let (a, b) = (
+            first.to_str().expect("utf-8 路径").to_owned(),
+            second.to_str().expect("utf-8 路径").to_owned(),
+        );
+        let mut app = blank();
+        app.open_fresh(&a);
+        // 第二下在排队那段里落到：槽位只有一个，后一次顶掉前一次。
+        app.open_fresh(&b);
+        pump(&mut app, |app| {
+            app.snap
+                .as_ref()
+                .map(|s| s.commits.iter().any(|c| c.subject == "远端那条"))
+                .unwrap_or(false)
+        });
+        assert_eq!(app.snap.as_ref().unwrap().status.behind, 1, "最后停留那一本没抓");
+
+        // 回头看第一本：它那一次的队被顶掉了，远端那条不该在。
+        app.open(&a);
+        pump(&mut app, |app| app.snap.is_some());
+        let snap = app.snap.as_ref().unwrap();
+        assert!(
+            snap.commits.iter().all(|c| c.subject != "远端那条"),
+            "被顶掉的那一本也抓了一次：{:?}",
+            snap.commits.iter().map(|c| &c.subject).collect::<Vec<_>>()
+        );
+        assert_eq!(snap.status.behind, 0, "被顶掉的那一本也抓了一次");
+        let _ = std::fs::remove_dir_all(&first_root);
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second_root);
+        let _ = std::fs::remove_dir_all(&second);
     }
 
     /// amend：勾上「修正上一条」之后，提交按钮/⌘Enter 落地的是 `--amend`——

@@ -1130,6 +1130,10 @@ pub(crate) enum PushPhase {
 pub(crate) enum FetchPhase {
     Fetching,
     Done(f64),
+    /// 抓了但没抓到（离线、凭据不对、远端拒绝）。也报出来而不是当没发生：抓一次之后
+    /// 5 分钟之内不会再自己抓（`data::FETCH_GAP`），这一格是那 5 分钟里唯一告诉用户
+    /// 「列表不是远端最新的、要看最新的请手点抓取」的地方。
+    Failed(f64),
 }
 
 pub(crate) enum Msg {
@@ -1159,9 +1163,10 @@ pub(crate) enum Msg {
     PushDone(std::result::Result<(), String>),
     /// 后台那次抓取开始了（`repo` 对不上就不显示：人已经切走了）。
     Fetching { repo: String },
-    /// 后台那次抓取结束了（成功失败都到这儿）。失败**不弹 toast**：离线打开仓库是常态，
-    /// 状态栏报一句「没抓到」就够了，真正的报错留给用户手点「抓取」那一条路。
-    Fetched { repo: String },
+    /// 后台那次抓取结束了（成功失败都到这儿）。`ok` 决定状态栏收成「已抓取」还是
+    /// 「没抓到」。失败**不弹 toast**：离线打开仓库是常态，状态栏那一句就够了，
+    /// 真正的报错留给用户手点「抓取」那一条路。
+    Fetched { repo: String, ok: bool },
     /// 克隆回来的只有「成了在哪」或者「为什么没成」，没有快照——成了之后由 `add_repo`
     /// 自己去开那个仓库（它会再发一次 `Msg::Loaded`）。
     Cloned(std::result::Result<String, String>),
@@ -1221,6 +1226,14 @@ pub struct Gitx {
     /// 后台抓取（打开仓库 / 点 tab 那一下）的状态，见 `FetchPhase`。
     /// 和 `push_state` 分开：抓取失败不弹 toast，也不会盖住「正在推送」那一格。
     pub(crate) fetch_state: Option<FetchPhase>,
+    /// 排着队、还没到点的那一次抓取：（仓库路径，到点时刻）。**只有一个槽位**——
+    /// 连续点几个 tab 时后一次直接覆盖前一次，所以一串切换里只有最后停留那一本真的发请求
+    /// （见 `data::FETCH_DEBOUNCE`）。用真钟不用 egui 时钟：后者跟着 `RawInput::time` 走，
+    /// 无头判据里每帧都是新 `Context`，时钟不动，排的队永远到不了点。
+    pub(crate) fetch_due: Option<(String, std::time::Instant)>,
+    /// 上一次自动/手工抓取各仓库的时刻，用来压掉 `data::FETCH_GAP` 之内的重复抓取。
+    /// 只活在这次进程里：重启后第一次打开仓库照抓一次——用户开这个程序就是想看最新的。
+    pub(crate) last_fetch: std::collections::HashMap<String, std::time::Instant>,
     pub(crate) note: Option<String>,
     /// `note` 第一次出现的时刻（egui 时间，秒）。toast 靠它结算 8 秒超时；
     /// `None` 表示这一帧还没画过。无头判据直接往 `RawInput::time` 塞值来造「过了 8 秒」。

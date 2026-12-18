@@ -256,6 +256,8 @@ impl Gitx {
             busy: false,
             push_state: None,
             fetch_state: None,
+            fetch_due: None,
+            last_fetch: std::collections::HashMap::new(),
             note: None,
             note_at: None,
             log_filter: String::new(),
@@ -530,15 +532,54 @@ impl Gitx {
         self.history = None;
         self.hist_seq += 1;
         self.busy = true;
+        // 列表永远先拿本地那份：抓取在后台排着队，界面不等网络。
+        spawn_snapshot(&self.tx, path, self.topo, &self.scope);
         if fresh {
-            spawn_snapshot_fetching(&self.tx, path, self.topo, &self.scope);
-        } else {
-            spawn_snapshot(&self.tx, path, self.topo, &self.scope);
+            self.schedule_fetch(path);
         }
         // 开仓库那一帧就要把差异取回来：日志第一行「Uncommitted changes」已经是选中态了，
         // 右边却写着「没有差异」——真窗口 2026-10-23 16:16 拍到的正是这张。选中行和
         // 差异区各说各话，无头判据全绿（它们都是先点一行再看，没人看过只 `open()` 的壳）。
         self.request(Target::Working { staged: false, path: None, untracked: false });
+    }
+
+    /// 排一次「打开仓库时顺手抓远端」，两条节流见 `data::FETCH_DEBOUNCE` / `FETCH_GAP`：
+    ///
+    /// - 排队只有一个槽位，后一次直接顶掉前一次：连着点几个 tab 时只有最后停留那一本发请求。
+    /// - 同一本仓库 `FETCH_GAP`（5 分钟）之内抓过就不再排，连点同一枚 tab 不会反复问远端。
+    ///
+    /// 手点「抓取」（`Action::Fetch`）不走这里，它是一次明确的指令，不受节流。
+    fn schedule_fetch(&mut self, path: &str) {
+        // 先清空：即使这一次被 5 分钟那条挡掉，也不能让上一次排着的队还替它发请求。
+        self.fetch_due = None;
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last_fetch.get(path) {
+            if now.saturating_duration_since(*last) < FETCH_GAP {
+                return;
+            }
+        }
+        self.fetch_due = Some((path.to_owned(), now + FETCH_DEBOUNCE));
+    }
+
+    /// 排队到点就在这一帧发出去（返回下一次到点的期限给 `request_repaint_after`）。
+    ///
+    /// 到点时**再对一眼仓库**：排着队的那一阵用户可能又开了别的仓库，而那一本没通过
+    /// 节流（5 分钟内抓过），槽位是空的、替他发就成了「抓了用户已经离开的那本」。
+    fn tick_fetch(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let (path, at) = self.fetch_due.as_ref()?;
+        if now < *at {
+            return Some(*at);
+        }
+        let path = path.clone();
+        self.fetch_due = None;
+        if self.repo.as_deref() != Some(path.as_str()) {
+            return None;
+        }
+        // 记在**发出去**这一刻：抓取成没成由 `Msg::Fetched` 说给状态栏，这里只管
+        // 「这一本刚问过远端」——失败也照样压 5 分钟，重试是手点「抓取」的事。
+        self.last_fetch.insert(path.clone(), now);
+        spawn_fetch(&self.tx, &path, self.topo, &self.scope);
+        None
     }
 
     /// 筛选条上那枚「层级顺序」。换排序 = 重新取一次列表：图序列的分组跟着变，
@@ -1089,6 +1130,11 @@ impl Gitx {
         // 碰不到 `self`。`CommitAndPush` 也走这儿——「提交并推送」整段都算推送。
         if matches!(action, Action::PushRefs { .. } | Action::CommitAndPush { .. }) {
             self.push_state = Some(PushPhase::Pushing);
+        }
+        // 手点「抓取」也是抓过：记上这一笔，紧接着点 tab 时自动那一路就不会再问一遍同一个远端
+        // （`data::FETCH_GAP`）。手点本身不受节流——它是用户明确要的那一下。
+        if matches!(action, Action::Fetch | Action::FetchRemote(_)) {
+            self.last_fetch.insert(repo.clone(), std::time::Instant::now());
         }
         let tx = self.tx.clone();
         let (topo, scope) = (self.topo, self.scope.clone());
@@ -2082,13 +2128,15 @@ impl Gitx {
                         self.fetch_state = Some(FetchPhase::Fetching);
                     }
                 }
-                Msg::Fetched { repo } => {
+                Msg::Fetched { repo, ok } => {
                     if self.repo.as_deref() != Some(repo.as_str()) {
                         continue;
                     }
                     // 只在「这格还写着正在抓」时收口：中途已经清掉的那一格不该被迟到的一句点亮。
                     if matches!(self.fetch_state, Some(FetchPhase::Fetching)) {
-                        self.fetch_state = Some(FetchPhase::Done(ctx.input(|i| i.time)));
+                        let now = ctx.input(|i| i.time);
+                        self.fetch_state =
+                            Some(if ok { FetchPhase::Done(now) } else { FetchPhase::Failed(now) });
                     }
                 }
                 Msg::Note(s) => {
@@ -2130,6 +2178,12 @@ impl Gitx {
             if self.board.seed_seen() {
                 self.persist_seen();
             }
+        }
+        // 打开仓库那一次的抓取：排到点就在这一帧发出去。没到点就让静止的窗口自己醒来
+        // ——不是每帧都有人按键盘，`request_repaint_after` 才是「到点喊我」的那根闹钟。
+        if let Some(at) = self.tick_fetch(std::time::Instant::now()) {
+            let wait = at.saturating_duration_since(std::time::Instant::now());
+            ctx.request_repaint_after(wait.max(std::time::Duration::from_millis(16)));
         }
         // `unknown` 的到点重问。返回最早下一次到点，让静止的窗口自己醒来看这一眼：
         // 没人要重绘就没人看表，「等 4 秒再问」会等到用户下次动鼠标。
@@ -4662,6 +4716,17 @@ impl Gitx {
                             None
                         } else {
                             Some(tr!("已抓取", "Fetched").to_owned())
+                        }
+                    }
+                    // 没抓到要说出来：下面 5 分钟之内不会再自己抓（`FETCH_GAP`），
+                    // 这一句是那段时间里唯一告诉用户「列表不是远端最新的」的地方。
+                    // 留 4 秒而不是 2 秒：这句是提醒，读一半就消失等于没提醒。
+                    Some(FetchPhase::Failed(t)) => {
+                        if push_now - *t > 4.0 {
+                            self.fetch_state = None;
+                            None
+                        } else {
+                            Some(tr!("没抓到远端", "Fetch failed").to_owned())
                         }
                     }
                 };

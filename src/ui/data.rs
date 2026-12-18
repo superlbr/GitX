@@ -144,34 +144,38 @@ pub(crate) fn spawn_snapshot(tx: &Sender<Msg>, repo: &str, topo: bool, scope: &g
     });
 }
 
-/// 打开仓库那一帧：先给一份**本地**快照（列表不等网络），再静默抓一次远端，
-/// 抓完重新取一份。
+/// 打开仓库那一族入口（首页卡片 / 顶栏 tab / 添加 / 克隆 / 启动恢复）要抓远端的节流。
+///
+/// `FETCH_DEBOUNCE`：连点几个 tab 时只在最后一个上发请求。一串切换里每一本都抓一次，
+/// 换来的是几次没人看的网络往返，还会把状态栏那格刷成一串「正在抓取…」。
+///
+/// `FETCH_GAP`：同一本仓库 5 分钟内不再自动抓。用户在几本仓库之间来回点是很常见的动作
+/// （对 diff、看分支），每点一次都往远端要一遍增量没有意义——远端跟踪指针 5 分钟前的
+/// 那份和现在的差别，远小于一次误判「列表里没有」的代价。手点「抓取」不受这两条约束。
+pub(crate) const FETCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(350);
+pub(crate) const FETCH_GAP: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// 抓一次远端，抓完把列表换成新的那一份。
 ///
 /// 远程跟踪指针（`refs/remotes/...`）只有抓取之后才动。不抓的话，「远端已经推了、
 /// 本地没拉」的那一批提交在本地根本没有对象可走——`git log` 无论走哪一档都画不出来。
-/// 抓取失败（离线、缺凭据）就当没发生：列表停在第一份快照上，用户手里那本仓库照常能用。
-pub(crate) fn spawn_snapshot_fetching(tx: &Sender<Msg>, repo: &str, topo: bool, scope: &git::Scope) {
+/// 抓取失败（离线、缺凭据）就当没发生：列表停在上一次那份快照上，用户手里那本仓库照常能用。
+///
+/// 只干抓取这一件事，不顺手发开场那份本地快照：那一份由 `spawn_snapshot` 在打开仓库
+/// 的那一帧单独发（列表不等网络），这里只在节流到点之后跑。
+pub(crate) fn spawn_fetch(tx: &Sender<Msg>, repo: &str, topo: bool, scope: &git::Scope) {
     let (tx, repo, scope) = (tx.clone(), repo.to_owned(), scope.clone());
     gitx::lang::spawn(move || {
-        match snapshot_of(&repo, topo, &scope) {
-            Ok(s) => {
-                let _ = tx.send(Msg::Loaded { repo: repo.clone(), snap: Box::new(s) });
-            }
-            Err(e) => {
-                let _ = tx.send(Msg::Failed(format!("{repo}: {e}")));
-                return;
-            }
-        }
         // 没有远端就没有可抓的；有远端才值得付一次网络往返。
         let has_remote = git::remotes(&repo).map(|r| !r.is_empty()).unwrap_or(false);
         if !has_remote {
             return;
         }
-        // 开始/结束都报一声：状态栏那格是「打开仓库真的抓了一下」唯一看得见的地方
+        // 开始/结束都报一声：状态栏那格是「后台真的抓了一下」唯一看得见的地方
         // （静默抓取和没抓，在两帧之间长得一模一样）。
         let _ = tx.send(Msg::Fetching { repo: repo.clone() });
         let ok = git::fetch_quiet(&repo);
-        let _ = tx.send(Msg::Fetched { repo: repo.clone() });
+        let _ = tx.send(Msg::Fetched { repo: repo.clone(), ok });
         if !ok {
             return;
         }
