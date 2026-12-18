@@ -4301,6 +4301,67 @@ use crate::viewport;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 端到端：远端已经推了、本地没拉。打开仓库那一下后台**自己抓一次**，
+    /// 列表里就该有远端那条，而且挂着 `origin/main` 药丸——不需要用户先按「抓取」。
+    ///
+    /// 用户报的两个缺口是同一处：「远程分支跟本地冲突」「远程提交了本地没拉」，
+    /// 那几条只从 `refs/remotes/...` 可达。抓取是取数的前提（没抓本地连对象都没有），
+    /// 试走 `HEAD ∪ 上游` 是画得出来的前提（见核心层 `the_current_scope_walks_the_upstream_too`）。
+    #[test]
+    fn opening_a_repo_fetches_so_remote_only_commits_appear() {
+        let root = std::env::temp_dir().join(format!("gitx-remote-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("造临时目录");
+        let origin = root.join("origin.git");
+        git_in(&root, &["init", "--bare", "-q", "origin.git"]);
+
+        // 本地这一本：真仓库 + 一条上游。`push -u` 是「上游」那两个字的来源。
+        let local = scratch_repo("ahead");
+        git_in(&local, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        git_in(&local, &["push", "-q", "-u", "origin", "main"]);
+
+        // 另一本克隆往远端推一条：本地此刻还没抓，`origin/main` 停在「起点」。
+        git_in(&root, &["clone", "-q", "origin.git", "other"]);
+        let other = root.join("other");
+        git_in(&other, &["config", "user.email", "t@t.com"]);
+        git_in(&other, &["config", "user.name", "tester"]);
+        std::fs::write(other.join("b.txt"), "远端\n").unwrap();
+        git_in(&other, &["add", "-A"]);
+        git_in(&other, &["commit", "-q", "-m", "远端那条"]);
+        git_in(&other, &["push", "-q", "origin", "main"]);
+        assert_ne!(
+            git_in(&local, &["rev-parse", "origin/main"]),
+            git_in(&origin, &["rev-parse", "main"]),
+            "前置失效：本地那个远程跟踪指针已经是新的了"
+        );
+
+        let path = local.to_str().expect("utf-8 路径").to_owned();
+        let mut app = blank();
+        app.open_fresh(&path);
+        pump(&mut app, |a| {
+            a.snap.as_ref().map(|s| s.commits.iter().any(|c| c.subject == "远端那条")).unwrap_or(false)
+        });
+
+        let snap = app.snap.as_ref().unwrap();
+        let at = snap
+            .commits
+            .iter()
+            .position(|c| c.subject == "远端那条")
+            .unwrap_or_else(|| panic!("远端那条不在列表里：{:?}", snap.commits.iter().map(|c| &c.subject).collect::<Vec<_>>()));
+        assert!(
+            snap.badges[at].iter().any(|b| b.label == "origin/main"),
+            "远端那条没挂 `origin/main` 药丸：{:?}",
+            snap.badges[at]
+        );
+        assert_eq!(
+            app.snap.as_ref().unwrap().status.behind,
+            1,
+            "快照里的「落后」没跟着抓取更新"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
     /// amend：勾上「修正上一条」之后，提交按钮/⌘Enter 落地的是 `--amend`——
     /// 提交条数不变、上一条换成新信息、已暂存内容并进同一条，落地后勾自动去掉。
     #[test]

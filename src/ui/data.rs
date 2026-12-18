@@ -144,6 +144,37 @@ pub(crate) fn spawn_snapshot(tx: &Sender<Msg>, repo: &str, topo: bool, scope: &g
     });
 }
 
+/// 打开仓库那一帧：先给一份**本地**快照（列表不等网络），再静默抓一次远端，
+/// 抓完重新取一份。
+///
+/// 远程跟踪指针（`refs/remotes/...`）只有抓取之后才动。不抓的话，「远端已经推了、
+/// 本地没拉」的那一批提交在本地根本没有对象可走——`git log` 无论走哪一档都画不出来。
+/// 抓取失败（离线、缺凭据）就当没发生：列表停在第一份快照上，用户手里那本仓库照常能用。
+pub(crate) fn spawn_snapshot_fetching(tx: &Sender<Msg>, repo: &str, topo: bool, scope: &git::Scope) {
+    let (tx, repo, scope) = (tx.clone(), repo.to_owned(), scope.clone());
+    gitx::lang::spawn(move || {
+        match snapshot_of(&repo, topo, &scope) {
+            Ok(s) => {
+                let _ = tx.send(Msg::Loaded { repo: repo.clone(), snap: Box::new(s) });
+            }
+            Err(e) => {
+                let _ = tx.send(Msg::Failed(format!("{repo}: {e}")));
+                return;
+            }
+        }
+        // 没有远端就没有可抓的；有远端才值得付一次网络往返。
+        let has_remote = git::remotes(&repo).map(|r| !r.is_empty()).unwrap_or(false);
+        if !has_remote || !git::fetch_quiet(&repo) {
+            return;
+        }
+        // 抓回来的只在**还能用**的时候换掉列表：中途切了仓库/范围，这份回复由
+        // `Msg::Loaded` 那侧按仓库名挡掉（和 `spawn_snapshot` 同一条路）。
+        if let Ok(s) = snapshot_of(&repo, topo, &scope) {
+            let _ = tx.send(Msg::Loaded { repo, snap: Box::new(s) });
+        }
+    });
+}
+
 /// 文件历史一次取多少条。SourceTree 的文件历史是一张可滚动的长表，这里先钉 200：
 /// 再多就得上分页，而这一批的判据只需要「能列出改动过它的提交」。
 pub(crate) const FILE_LOG_MAX: u32 = 200;

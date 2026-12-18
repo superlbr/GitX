@@ -919,7 +919,8 @@ fn parse_status(out: &str) -> RepoStatus {
 pub enum Scope {
     /// Every ref in the repo: `git log --all`.
     All,
-    /// The current branch: ask git for nothing and let it fall back to HEAD.
+    /// 当前分支：`HEAD`，加上它的上游（设了的话，见 `upstream_ref`）。
+    /// 没有上游时退化成「git 自己落到 HEAD」。
     Current,
     /// One revision's ancestors: the name goes to git as a positional argument.
     Rev(String),
@@ -931,6 +932,8 @@ pub fn commits(
     author: Option<&str>,
     path: Option<&str>,
 ) -> Result<Vec<Commit>> {
+    // `Scope::Current` 会并上当前分支的上游：远端已经推了、本地没拉的那几条也是
+    // 「这条分支的历史」，不并进来用户在列表里就看不见它们（见 `log_commits`）。
     log_commits(repo, max, author, path, false, 0, &Scope::Current, None, None)
 }
 
@@ -1040,7 +1043,7 @@ fn log_args(
     skip: u32,
     scope: &Scope,
     grep: Option<&str>,
-    pending: Option<&str>,
+    extra: &[&str],
 ) -> Vec<String> {
     let fmt = LOG_FMT;
     let mut args: Vec<String> = vec![
@@ -1087,15 +1090,18 @@ fn log_args(
         }
     }
     // 进行中那次操作卡住的那条提交**只从那个哨兵可达**：`git log` 只走 HEAD 时，
-    // 「正在被合进来」的那一批在冲突的历史列表里一条都不出现。
+    // 「正在被合进来」的那一批在冲突的历史列表里一条都不出现。当前分支的上游
+    // （`origin/main`）同一条理由：远端推了、本地没拉/分叉的那些提交只从
+    // `refs/remotes/<远端>/<分支>` 可达，不并进来就整批看不见。
     // 位置同理排在 `--` 之前。还有一条容易漏的：`Scope::Current` 平时什么都不写，
     // 是让 git 自己落到 HEAD；一旦外面多了第二条 rev，那个空位就没人补了，
     // `git log <sha>` 变成「只看这条的祖先」——HEAD 那侧反而整批消失。
-    if let Some(p) = pending.map(str::trim).filter(|p| !p.is_empty()) {
+    let revs: Vec<&str> = extra.iter().copied().filter(|r| !r.trim().is_empty()).collect();
+    if !revs.is_empty() {
         if matches!(scope, Scope::Current) {
             args.push("HEAD".into());
         }
-        args.push(p.to_string());
+        args.extend(revs.iter().map(|r| r.trim().to_string()));
     }
     if let Some(p) = path {
         let q = p.trim();
@@ -1137,6 +1143,17 @@ fn parse_log(out: &str) -> Vec<Commit> {
     commits
 }
 
+/// 当前分支的远程跟踪指针全名（`origin/main`）。
+///
+/// `@{upstream}` 只有设过上游才解得开；没设时 git 非零退出，那是「这一档就只看
+/// HEAD」，不是错误。分离 HEAD 时同样解不开——`eff_scope` 那时已经换成 `--all`。
+fn upstream_ref(repo: &str) -> Option<String> {
+    run_git(repo, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 fn log_commits(
     repo: &str,
     max: u32,
@@ -1148,10 +1165,19 @@ fn log_commits(
     grep: Option<&str>,
     pending: Option<&str>,
 ) -> Result<Vec<Commit>> {
-    let out = match run_git(
-        repo,
-        &str_slice(&log_args(max, author, path, topo, skip, scope, grep, pending)),
-    ) {
+    // 当前分支那一档走的是 `HEAD` **加上上游**：远端已经推送、本地还没拉取（或已经
+    // 分叉）的提交只从远程跟踪指针可达，`git log HEAD` 一条都走不到——用户看到的
+    // 就是「远端明明推了，列表里没有」。上游在前、进行中操作的哨兵在后：翻页
+    // （`--skip`）数的是同一次遍历的顺序，两处拼接必须逐字节一致。
+    let upstream = if matches!(scope, Scope::Current) { upstream_ref(repo) } else { None };
+    let mut extra: Vec<&str> = Vec::new();
+    if let Some(u) = upstream.as_deref() {
+        extra.push(u);
+    }
+    if let Some(p) = pending {
+        extra.push(p);
+    }
+    let out = match run_git(repo, &str_slice(&log_args(max, author, path, topo, skip, scope, grep, &extra))) {
         Ok(out) => out,
         // 刚 `git init` 出来的仓库有分支、还没有一条提交：`git log` 在这种仓库上退出 128，
         // 说的是 `does not have any commits yet`。那是**一份空的日志**，不是错误——
@@ -2446,6 +2472,21 @@ pub fn fetch(repo: &str, remote: Option<&str>, node: Option<&str>) -> Result<()>
         None => Vec::new(),
     };
     fetch_rewritten(repo, remote, &rewrite)
+}
+
+/// 打开仓库时**后台自己发**的那一次抓取：成功给 `true`，任何失败都只是 `false`。
+///
+/// 和 [`fetch`] 的差别只有环境：`GIT_TERMINAL_PROMPT=0` 关掉终端提问，
+/// `GIT_ASKPASS=/usr/bin/true` 让 ssh 的私钥口令也拿不到一个字。这一次没有用户
+/// 站在终端前，缺凭据时不能把线程挂在 `Username:` 或钥匙串弹窗上；凭据管理器
+/// 照常先参与（它们不看这两个变量），平时该通的还是通。
+pub fn fetch_quiet(repo: &str) -> bool {
+    run_git_env(
+        repo,
+        &["fetch", "--all"],
+        &[("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", "/usr/bin/true")],
+    )
+    .is_ok()
 }
 
 /// The git half of [`fetch`], with the rewrite already turned into `-c` args.
@@ -4102,8 +4143,8 @@ mod tests {
     /// 否则切一次排序，用户看到的提交集合会静默变掉。
     #[test]
     fn topo_switch_only_adds_the_order_flag() {
-        let plain = log_args(10, Some("nobody"), Some("src/a.rs"), false, 0, &Scope::Current, None, None);
-        let topo = log_args(10, Some("nobody"), Some("src/a.rs"), true, 0, &Scope::Current, None, None);
+        let plain = log_args(10, Some("nobody"), Some("src/a.rs"), false, 0, &Scope::Current, None, &[]);
+        let topo = log_args(10, Some("nobody"), Some("src/a.rs"), true, 0, &Scope::Current, None, &[]);
         assert!(!plain.iter().any(|a| a == "--topo-order"), "日期序里冒出 topo 参数");
         assert_eq!(topo.iter().filter(|a| *a == "--topo-order").count(), 1);
         let without = |v: Vec<String>| {
@@ -4118,8 +4159,8 @@ mod tests {
     /// `git log --skip=0` 合法但白拼一个参数，也让「有没有下一页」的判断少了对照。
     #[test]
     fn the_page_offset_only_adds_skip() {
-        let first = log_args(3, None, None, false, 0, &Scope::Current, None, None);
-        let second = log_args(3, None, None, false, 3, &Scope::Current, None, None);
+        let first = log_args(3, None, None, false, 0, &Scope::Current, None, &[]);
+        let second = log_args(3, None, None, false, 3, &Scope::Current, None, &[]);
         assert!(!first.iter().any(|a| a.starts_with("--skip")), "第一页发了 --skip");
         assert_eq!(second.iter().filter(|a| a.starts_with("--skip")).count(), 1);
         assert!(second.contains(&"--skip=3".to_owned()));
@@ -4132,8 +4173,8 @@ mod tests {
     /// 和 `topo_switch_only_adds_the_order_flag` 同一个理由：换筛选条件不许顺带改别的参数。
     #[test]
     fn the_rev_argument_only_adds_the_rev_before_the_pathspec() {
-        let all = log_args(10, Some("nobody"), Some("src/a.rs"), false, 0, &Scope::Current, None, None);
-        let one = log_args(10, Some("nobody"), Some("src/a.rs"), false, 0, &Scope::Rev("side".into()), None, None);
+        let all = log_args(10, Some("nobody"), Some("src/a.rs"), false, 0, &Scope::Current, None, &[]);
+        let one = log_args(10, Some("nobody"), Some("src/a.rs"), false, 0, &Scope::Rev("side".into()), None, &[]);
         assert_eq!(one.len(), all.len() + 1, "多出来的不止那一个参数：{one:?}");
         let without: Vec<String> = one.iter().filter(|a| **a != "side").cloned().collect();
         assert_eq!(without, all, "选分支顺带改了别的参数：{all:?}");
@@ -4142,8 +4183,8 @@ mod tests {
         assert!(at < dash, "rev 落在 `--` 后面就被当成路径了：{one:?}");
         // 空白的那一位等于没选：不给 git 传一个空参数（它会报 ambiguous argument）。
         assert_eq!(
-            log_args(10, None, None, false, 0, &Scope::Rev("  ".into()), None, None),
-            log_args(10, None, None, false, 0, &Scope::Current, None, None)
+            log_args(10, None, None, false, 0, &Scope::Rev("  ".into()), None, &[]),
+            log_args(10, None, None, false, 0, &Scope::Current, None, &[])
         );
     }
 
@@ -4153,8 +4194,8 @@ mod tests {
     /// `--all` 同样必须在 `--` 前面——落到后面 git 当它是路径，列表安静地回空。
     #[test]
     fn the_all_scope_adds_only_dash_all_in_the_rev_slot() {
-        let cur = log_args(10, Some("nobody"), Some("src/a.rs"), false, 0, &Scope::Current, None, None);
-        let all = log_args(10, Some("nobody"), Some("src/a.rs"), false, 0, &Scope::All, None, None);
+        let cur = log_args(10, Some("nobody"), Some("src/a.rs"), false, 0, &Scope::Current, None, &[]);
+        let all = log_args(10, Some("nobody"), Some("src/a.rs"), false, 0, &Scope::All, None, &[]);
         assert_eq!(all.len(), cur.len() + 1, "多出来的不止 --all：{all:?}");
         assert_eq!(all.iter().filter(|a| *a == "--all").count(), 1, "--all 发了不止一次");
         let without: Vec<String> = all.iter().filter(|a| *a != "--all").cloned().collect();
@@ -4171,8 +4212,8 @@ mod tests {
     /// 否则一次搜索会连带改掉用户看到的范围/排序。
     #[test]
     fn the_subject_search_adds_only_fixed_strings_grep() {
-        let plain = log_args(10, None, None, false, 0, &Scope::Current, None, None);
-        let one = log_args(10, None, None, false, 0, &Scope::Current, Some("README(1)"), None);
+        let plain = log_args(10, None, None, false, 0, &Scope::Current, None, &[]);
+        let one = log_args(10, None, None, false, 0, &Scope::Current, Some("README(1)"), &[]);
         // 三位各自先问一遍，再问长度：长度那条会把「少了谁」糊成一团（M19/M20 实测都只报
         // 「多出来的不止那三位」，看不出掉的是 `-F` 还是 `-i`）。
         assert_eq!(one.iter().filter(|a| **a == "-F").count(), 1, "-F 没发或发了多次");
@@ -4187,7 +4228,7 @@ mod tests {
         assert_eq!(without, plain, "搜说明顺带改了别的参数：{plain:?}");
         // 空白那一位等于没搜：不给 git 发一条 `--grep=`（那会命中每一条提交）。
         assert_eq!(
-            log_args(10, None, None, false, 0, &Scope::Current, Some("  "), None),
+            log_args(10, None, None, false, 0, &Scope::Current, Some("  "), &[]),
             plain,
             "空搜索串发了 --grep"
         );
@@ -4323,8 +4364,88 @@ mod tests {
         assert_eq!(all.len().to_string(), want, "--all 的条数和仓库里的对不上：{all:?}");
     }
 
-    /// 冲突合并时，历史列表要看得见**正被合进来**的那几条提交。
+    /// 远端推了、本地没拉（或者本地也提交了、已经分叉）：那几条提交只从
+    /// `refs/remotes/origin/<分支>` 可达。用户报的「远程提交的分支跟本地冲突、
+    /// 列表里看不到」就是这一格——「当前分支」那一档必须走 `HEAD ∪ 上游`。
     ///
+    /// 抓取之前本地连那个对象都没有，那不是取数写错（任何范围都画不出来）；
+    /// 抓取之后才谈得上「列不列」。所以这条判据两头都问：抓之前**确实**没有，
+    /// 抓之后**必须**有，并且 HEAD 那侧一条不少。
+    #[test]
+    fn the_current_scope_walks_the_upstream_too() {
+        let (_d, p) = init_repo();
+        let remote = tempfile::tempdir().unwrap();
+        let remote_dir = remote.path().to_str().unwrap();
+        git(remote_dir, &["init", "--bare", "-q", "upstream.git"]);
+        let url = format!("{remote_dir}/upstream.git");
+        git(&p, &["remote", "add", "origin", &url]);
+        let branch = current_branch(&p).unwrap();
+        assert_eq!(upstream_ref(&p), None, "还没设上游就解出了一个名字");
+        push(&p, Some("origin"), Some(&branch), false, true).unwrap();
+        assert_eq!(upstream_ref(&p), Some(format!("origin/{branch}")), "上游全名没解对");
+
+        // 另一本克隆往远端推一条：本地这一侧此刻连对象都没有。
+        let other = tempfile::tempdir().unwrap();
+        let q = other.path().to_str().unwrap().to_owned();
+        git(&q, &["clone", "-q", &url, "."]);
+        git(&q, &["config", "user.email", "t@t.com"]);
+        git(&q, &["config", "user.name", "tester"]);
+        fs::write(format!("{q}/b.txt"), "远端\n").unwrap();
+        git(&q, &["add", "-A"]);
+        git(&q, &["commit", "-q", "-m", "远端那条"]);
+        git(&q, &["push", "-q", "origin", &format!("HEAD:{branch}")]);
+
+        let subjects = |l: Vec<Commit>| -> Vec<String> { l.iter().map(|c| c.subject.clone()).collect() };
+        let before = subjects(commits(&p, 50, None, None).unwrap());
+        assert_eq!(before, vec!["init".to_owned()], "没抓之前本地确实没有那一条：{before:?}");
+
+        fetch(&p, None, None).unwrap();
+        let after = subjects(commits(&p, 50, None, None).unwrap());
+        assert!(after.contains(&"远端那条".to_owned()), "抓完远端那条还是不在列表里：{after:?}");
+        assert!(after.contains(&"init".to_owned()), "并上游把 HEAD 那侧挤掉了：{after:?}");
+
+        // 分叉：本地也提交一条，两侧都得在——这就是「远程跟本地冲突」时用户要看的那份历史。
+        fs::write(format!("{p}/c.txt"), "本地\n").unwrap();
+        git(&p, &["add", "-A"]);
+        git(&p, &["commit", "-q", "-m", "本地那条"]);
+        let diverged = subjects(commits(&p, 50, None, None).unwrap());
+        for want in ["本地那条", "远端那条", "init"] {
+            assert!(diverged.contains(&want.to_owned()), "分叉后「{want}」不在列表里：{diverged:?}");
+        }
+        // 翻页走的是同一条 argv：两页接起来不重不漏（`--skip` 数的是同一次遍历）。
+        let mut paged = subjects(commits_page(&p, 0, 2, false, &Scope::Current, None).unwrap());
+        paged.extend(subjects(commits_page(&p, 2, 2, false, &Scope::Current, None).unwrap()));
+        assert_eq!(paged.len(), 3, "两页加起来不是三条：{paged:?}");
+        for want in ["本地那条", "远端那条", "init"] {
+            assert!(paged.contains(&want.to_owned()), "翻页把「{want}」翻丢了：{paged:?}");
+        }
+    }
+
+    /// 上游落在**位置参数那一格**：`HEAD` 之后、`--` 之前。落到 `--` 后面 git 读成
+    /// pathspec，列表安静地回空；丢了 `HEAD` 那一格变成「只看上游的祖先」，本地
+    /// 那几条整批消失。
+    #[test]
+    fn the_upstream_is_a_second_walked_rev() {
+        let args = log_args(10, None, Some("src/a.rs"), false, 0, &Scope::Current, None, &["origin/main"]);
+        let dash = args.iter().position(|a| a == "--").expect("带路径筛选时该有 `--`");
+        let up = args.iter().position(|a| a == "origin/main").expect("上游没发出去");
+        assert!(up < dash, "上游落在 `--` 后面就被当成路径了：{args:?}");
+        assert_eq!(args[up - 1], "HEAD", "上游前面没写明 HEAD：{args:?}");
+        // 空白那一位等于没设上游：argv 逐字节不变（所有已钉的范围判据都不该被碰到）。
+        assert_eq!(
+            log_args(10, None, None, false, 0, &Scope::Current, None, &["  "]),
+            log_args(10, None, None, false, 0, &Scope::Current, None, &[]),
+            "空白上游改了 argv"
+        );
+        // 别的范围档不吃「补 HEAD」这一条：`--all` 那档本来就宽，再补一个位置参数
+        // 只会把遍历缩到那条 rev 上（`git log --all <sha>` 的写法虽然合法，意思却变了）。
+        let all_with = log_args(10, None, None, false, 0, &Scope::All, None, &["MERGE_HEAD"]);
+        assert!(all_with.contains(&"--all".to_string()), "{all_with:?}");
+        assert!(all_with.contains(&"MERGE_HEAD".to_string()), "{all_with:?}");
+        assert!(!all_with.contains(&"HEAD".to_string()), "所有分支那档不该再补 HEAD：{all_with:?}");
+    }
+
+    /// 冲突合并时，历史列表要看得见**正被合进来**的那几条提交。
     /// 那几条只从 `MERGE_HEAD` 可达，而 `git log` 不带位置参数时只走 HEAD —— 于是界面
     /// 报了「未解决的合并」、列出了冲突文件，列表里却找不到该点开的那几条提交。
     /// 用户在 gitx 里点「合并」撞出冲突后说的就是这一句：看不到冲突的提交。
@@ -4366,7 +4487,7 @@ mod tests {
     #[test]
     fn the_pending_rev_is_a_second_walked_rev_not_a_pathspec() {
         // 带上 pathspec，`--` 才真的在 argv 里 —— 那道闸要钉的是「pending 落在它之前」。
-        let cur = log_args(10, None, Some("src/a.rs"), false, 0, &Scope::Current, None, Some("deadbeef"));
+        let cur = log_args(10, None, Some("src/a.rs"), false, 0, &Scope::Current, None, &["deadbeef"]);
         let at = cur.iter().position(|a| a == "--").unwrap();
         assert!(cur[..at].contains(&"HEAD".to_string()), "当前分支那档没写明 HEAD：{cur:?}");
         assert!(cur[..at].contains(&"deadbeef".to_string()), "pending 落在了 `--` 之后：{cur:?}");
@@ -4376,14 +4497,14 @@ mod tests {
 
         for blank in ["", "   "] {
             assert_eq!(
-                log_args(10, None, None, false, 0, &Scope::Current, None, Some(blank)),
-                log_args(10, None, None, false, 0, &Scope::Current, None, None),
+                log_args(10, None, None, false, 0, &Scope::Current, None, &[blank]),
+                log_args(10, None, None, false, 0, &Scope::Current, None, &[]),
                 "空白 rev 不该改 argv"
             );
         }
         // 没有 pending 时 argv **逐字节不变**：所有已钉的范围/翻页/筛选判据都不该被这次改动碰到。
         assert_eq!(
-            log_args(3, None, None, true, 4, &Scope::Rev("side".into()), Some("g"), None),
+            log_args(3, None, None, true, 4, &Scope::Rev("side".into()), Some("g"), &[]),
             vec![
                 "log".to_string(),
                 "--max-count=3".into(),

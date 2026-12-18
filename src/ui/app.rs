@@ -320,7 +320,7 @@ impl Gitx {
             let known = last.filter(|p| app.repos.iter().any(|r| &r.path == p));
             let start = known.or_else(|| app.repos.first().map(|r| r.path.clone()));
             if let Some(path) = start {
-                app.open(&path);
+                app.open_fresh(&path);
             }
         }
         app
@@ -349,7 +349,7 @@ impl Gitx {
                 if let Ok(list) = db::list_repos(c) {
                     if list.iter().any(|r| r.path == root) {
                         self.repos = list;
-                        self.open(&root);
+                        self.open_fresh(&root);
                         return true;
                     }
                 }
@@ -363,7 +363,7 @@ impl Gitx {
                 group_name: String::new(),
             });
         }
-        self.open(&root);
+        self.open_fresh(&root);
         true
     }
 
@@ -477,7 +477,22 @@ impl Gitx {
         save_collapsed(self.conn.as_ref(), &self.collapsed_groups);
     }
 
+    /// 打开仓库，但**不碰网络**：换排序 / 换范围 / 动作落地后的重取都走这一档。
+    /// 用户主动「打开某一本仓库」那一族入口走 [`open_fresh`]。
     pub(crate) fn open(&mut self, path: &str) {
+        self.open_from(path, false);
+    }
+
+    /// 「打开这本仓库」：首页卡片、顶栏 tab、添加/克隆、启动恢复。
+    ///
+    /// 比 [`open`] 多做一件事——在后台静默抓一次远端。远程跟踪指针只有抓过才动，
+    /// 不抓的话「远端已经推了、本地没拉」的那一批提交在本地根本没有对象可走，
+    /// 任何范围都画不出来（用户报的正是「列表里看不到」）。
+    pub(crate) fn open_fresh(&mut self, path: &str) {
+        self.open_from(path, true);
+    }
+
+    fn open_from(&mut self, path: &str, fresh: bool) {
         self.repo = Some(path.to_string());
         // 打开仓库 = 离开首页。正在拖的那一张也跟着作废：它属于首页，离开了就不该
         // 在回来时还粘在指针上。
@@ -514,7 +529,11 @@ impl Gitx {
         self.history = None;
         self.hist_seq += 1;
         self.busy = true;
-        spawn_snapshot(&self.tx, path, self.topo, &self.scope);
+        if fresh {
+            spawn_snapshot_fetching(&self.tx, path, self.topo, &self.scope);
+        } else {
+            spawn_snapshot(&self.tx, path, self.topo, &self.scope);
+        }
         // 开仓库那一帧就要把差异取回来：日志第一行「Uncommitted changes」已经是选中态了，
         // 右边却写着「没有差异」——真窗口 2026-10-23 16:16 拍到的正是这张。选中行和
         // 差异区各说各话，无头判据全绿（它们都是先点一行再看，没人看过只 `open()` 的壳）。
@@ -2278,7 +2297,7 @@ impl Gitx {
             self.land(Intent { act: Some(a), ..Default::default() });
         }
         if let Some(p) = pick {
-            self.open(&p);
+            self.open_fresh(&p);
         }
         if let Some(i) = tool {
             // 卡片开着的时候顶栏不再接第二下 —— 上面那层遮罩挡的是**鼠标**，键盘是共享的：
@@ -3189,7 +3208,7 @@ impl Gitx {
             self.show_modal(m);
         }
         if let Some(path) = open_repo {
-            self.open(&path);
+            self.open_fresh(&path);
         }
         // 书签与分组：动作走 `land`（和其余面板同一条出口），两张要填名字的卡累积到这一帧末尾。
         if let Some(a) = shelf_action {
